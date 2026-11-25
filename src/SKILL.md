@@ -96,6 +96,10 @@ herdr-app do pane.swap '{"pane":"p12","target":"p14"}'
 syntax. It defaults to the focused terminal, requires an attached view, and uses
 the program's current keyboard mode and the same connection as typing.
 
+`terminal.paste {terminal?, text?}` defaults to the focused terminal and the
+clipboard. Supplying `text` leaves the clipboard alone and respects the
+program's bracketed paste mode. Only tabs and newlines are allowed as controls.
+
 `terminal.select_all {terminal?}` selects a terminal's whole screen and scrollback,
 ready for `terminal.copy`. Without a target it follows keyboard focus. In vim and
 other alternate-screen apps, it selects only that screen. Cmd+A runs it on macOS;
@@ -110,9 +114,10 @@ and soft-wrapped rows. Without `to`, word and line act like double and triple cl
 the inclusive moving end and follows it in the view: left, right, up, down, page_up,
 page_down, home, end, line_start, line_end. It fails without a selection.
 `terminal.clear_selection {terminal?}` clears it; `terminal.copy` copies the focused terminal's selection.
-These add no default keys or built-in copy mode. Mods read the inclusive selection
-endpoints from `focused().selection` or `terminals()`; null means none (or no
-attached view). Use `selection.end` as a copy-mode cursor. Selection facts update
+Mods can read the selected text without changing the clipboard using
+`selectionText(terminal?)`. It returns null when there is no selection.
+Mods read inclusive endpoints from `focused().selection` or `terminals()`.
+Null means there is no selection or no attached view. Use `selection.end` as a copy-mode cursor. Selection facts update
 when the selection changes, without refreshing readers on ordinary terminal output.
 A copy-mode mod can read an attached view with `terminalRows(terminal, from, count)`.
 It returns up to 128 rows at a time in the same coordinate space as the selection,

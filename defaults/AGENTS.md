@@ -836,9 +836,10 @@ The main ones:
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
   find bar state stays with that terminal), `terminal.select_all {terminal?}` (selects the whole
   screen and scrollback for copying; only the alternate screen in vim and similar apps;
-  Cmd+A on macOS, no default on Linux/Windows), `terminal.copy`, `terminal.paste` (copied
-  files, such as Finder's or a clipboard manager's image, as if dropped; an image
-  alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
+  Cmd+A on macOS, no default on Linux/Windows), `terminal.copy`, `terminal.paste {terminal?, text?}`
+  (explicit `text` uses the terminal's paste mode and leaves the clipboard alone.
+  Clipboard paste treats copied files as drops and handles a lone image like
+  `terminal.paste_image`), `terminal.paste_image` (Ctrl+V: an
   image, into a terminal on another machine: copied there, its path pasted; on
   Windows, clipboard text is pasted; otherwise Ctrl+V goes to the program, which
   reads the clipboard itself). TIFF and BMP clipboard
@@ -861,7 +862,9 @@ The main ones:
   `terminal.adjust_selection {terminal?, direction}` (left, right, up, down, page_up, page_down,
   home, end, line_start, line_end; moves the selection's end and follows it in the view;
   fails with no selection), `terminal.clear_selection {terminal?}`.
-  These default to the focused terminal, like scroll, and add no default keys or copy mode.
+  These default to the focused terminal and add no default keys.
+  `selectionText(terminal?)` reads the selected text without changing the clipboard
+  and returns null when no text is selected.
   `terminal.copy` copies the focused terminal's selection. `terminals()` and `focused()` expose
   `selection: {start: {row, col}, end: {row, col}} | null` when the selection changes.
   Start at the cursor with `terminal.select`; use `selection.end` as a copy-mode cursor.

@@ -17,6 +17,8 @@ use std::time::{Duration, SystemTime};
 include!(concat!(env!("OUT_DIR"), "/default_mods.rs"));
 include!(concat!(env!("OUT_DIR"), "/frame_mods.rs"));
 
+pub(crate) mod fork; // Fork hook: synchronous herdr.selectionText().
+
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]
@@ -936,24 +938,39 @@ fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot)
     })
 }
 
+/// Resolve a single attached view for synchronous mod reads. A peek or float
+/// may own the keyboard while the snapshot still names the underlying pane.
+/// Explicit addresses use the same ranking as AppWindow::shown_terminal_view.
+fn terminal_view<'a>(address: Option<&str>, window: &gpui::Window, cx: &'a App) -> Option<&'a crate::terminal::TerminalView> {
+    SNAPSHOT.with_borrow(|snapshot| {
+        let target = address.or_else(|| snapshot.focused["shown"].as_str())
+            .or_else(|| snapshot.focused["terminal"].as_str());
+        let own_pane = snapshot.panes.as_array().into_iter().flatten()
+            .find(|p| p["terminal"].as_str() == target).and_then(|p| p["pane"].as_str());
+        PANE_VIEWS.with_borrow(|views| {
+            views.iter().filter_map(|(pane, view)| {
+                let view = view.upgrade()?;
+                let view = view.read(cx);
+                if address.is_some_and(|requested| requested != view.address) {
+                    return None;
+                }
+                let focused = view.owns_keyboard_focus(window, cx);
+                if !focused && target != Some(view.address.as_str()) {
+                    return None;
+                }
+                let rank = (focused, view.on_screen_this_frame(), own_pane == Some(pane.as_str()));
+                Some((rank, view))
+            }).max_by_key(|(rank, _)| *rank).map(|(_, view)| view)
+        })
+    })
+}
+
 fn terminal_rows(args: &herdr_shell::HostArguments) -> herdr_shell::HostResult {
     let terminal = args.string(0)?;
     let from = u64::try_from(args.integer(1)?).map_err(|_| HostError::new("from must be nonnegative"))?;
     let count = u64::try_from(args.integer(2)?).map_err(|_| HostError::new("count must be nonnegative"))?;
     let rows = herdr_shell::with_current(|window, cx| {
-        SNAPSHOT.with_borrow(|snapshot| {
-            let own_pane = snapshot.panes.as_array().into_iter().flatten()
-                .find(|p| p["terminal"].as_str() == Some(terminal)).and_then(|p| p["pane"].as_str());
-            PANE_VIEWS.with_borrow(|views| {
-                views.iter().filter_map(|(pane, view)| {
-                    let view = view.upgrade()?;
-                    let view = view.read(cx);
-                    (view.address == terminal).then_some((pane, view))
-                }).max_by_key(|(pane, view)| {
-                    (view.owns_keyboard_focus(window, cx), view.on_screen_this_frame(), own_pane == Some(pane.as_str()))
-                }).map(|(_, view)| view.text_rows(from, count))
-            })
-        })
+        terminal_view(Some(terminal), window, cx).map(|view| view.text_rows(from, count))
     }).flatten();
 
     let Some(rows) = rows else { return Ok(HostValue::Null) };
@@ -1544,6 +1561,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         })
         .function("terminals", reader(reads.clone(), "terminals", |s| &s.terminals))
         .function("terminalRows", terminal_rows)
+        .function("selectionText", fork::selection_text_host) // Fork hook.
         .function("focused", reader(reads.clone(), "focused", |s| &s.focused))
         .function("layout", reader(reads.clone(), "layout", |s| &s.layout))
         .function("layoutOptions", reader(reads.clone(), "layoutOptions", |s| &s.layout_options))

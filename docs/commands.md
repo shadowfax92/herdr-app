@@ -368,9 +368,12 @@ Send one key in keys.json syntax, such as ctrl-b, to a terminal (default: the fo
 
 ## `terminal.paste`
 
-Paste into the focused terminal (copied files as if dropped; an image alone as terminal.paste_image pastes it).
+Paste into a terminal (default: the focused one). Explicit text uses bracketed paste when enabled and leaves the clipboard alone. Omit text to paste the clipboard (copied files as if dropped, an image alone as terminal.paste_image pastes it).
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+| `text` | no |
 
 ## `terminal.paste_image`
 
