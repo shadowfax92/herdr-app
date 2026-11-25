@@ -4,7 +4,6 @@
 
 use super::*;
 
-#[allow(dead_code)] // Used by Commit 3's copy_mode and unit tests.
 impl Vt {
     /// Expose the live terminal cursor in screen-space coordinates for copy mode entry.
     pub fn cursor_screen_position(&self) -> CellPosition {
@@ -14,11 +13,8 @@ impl Vt {
     /// Copy mode controls scrolling itself, including the row reserved for its
     /// status bar. Unlike select_at with an endpoint, this must leave the viewport alone.
     pub fn set_selection(&mut self, start: CellPosition, end: CellPosition) -> bool {
-        let (start, end) = if (start.row, start.col) <= (end.row, end.col) {
-            (start, end)
-        } else {
-            (end, start)
-        };
+        // The start stays anchored even when the moving end precedes it.
+        // Ghostty orders the text for copying without losing the direction.
         let Some(start_ref) = self.grid_ref(GHOSTTY_POINT_TAG_SCREEN, start.col, start.row) else {
             return false;
         };

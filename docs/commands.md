@@ -387,6 +387,16 @@ Search the focused terminal's screen and scrollback; the find bar and query stay
 
 No arguments.
 
+## `terminal.copy_mode`
+
+Toggle or drive native vi copy mode in a terminal (default: the focused one). action: toggle (default), enter, exit, key (with key), status.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+| `action` | no |
+| `key` | no |
+
 ## `agent.focus`
 
 Show an agent (sub-agents too).

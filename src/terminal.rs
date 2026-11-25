@@ -2,6 +2,7 @@
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
 mod drag_paths;
+pub(crate) mod copy_mode; // Fork hook: native vi copy mode + inline comment overlay sizing.
 mod fork; // Fork hook: direct bracketed paste, selection_text, and test helpers.
 
 use crate::hc::{Core, Stream};
@@ -114,6 +115,7 @@ pub enum TerminalEvent {
     ContextMenu(Point<Pixels>),
     /// Something the person asked for failed: an error toast.
     Notice { title: String, body: String },
+    CopyComment { quote: String }, // Fork hook: copy mode `c` requested an inline comment note card.
 }
 
 /// Rows of scrollback history as Ghostty's scrollbar reports them. `from_bottom`
@@ -241,6 +243,7 @@ pub struct TerminalView {
     search_input: Option<Entity<InputState>>,
     pending_search_nav: Option<bool>,
     search_task: Option<Task<()>>,
+    copy_mode: Option<copy_mode::CopyMode>, // Fork hook: native vi copy mode state.
     attach_deadline: Instant,
     /// Last observed distance; output only publishes transitions to/from the end.
     published_from_bottom: Option<u64>,
@@ -459,6 +462,7 @@ impl TerminalView {
             search_input: None,
             pending_search_nav: None,
             search_task: None,
+            copy_mode: None, // Fork hook.
             attach_deadline,
             published_from_bottom: None,
             _render_hold: None,
@@ -1090,6 +1094,7 @@ impl TerminalView {
             _ => unreachable!(),
         }
         drop(grid);
+        self.sync_copy_mode_external_selection(); // Fork hook.
         self.selection_changed(cx);
         self.publish_scroll_if_changed(cx);
         self.copy_primary(cx);
@@ -1099,6 +1104,7 @@ impl TerminalView {
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.grid.borrow_mut().vt.select_all();
+        self.sync_copy_mode_external_selection(); // Fork hook.
         self.selection_changed(cx);
         self.copy_primary(cx);
         cx.notify();
@@ -1106,6 +1112,7 @@ impl TerminalView {
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.grid.borrow_mut().vt.clear_selection();
+        self.sync_copy_mode_external_selection(); // Fork hook.
         self.selection_changed(cx);
         cx.notify();
     }
@@ -1239,6 +1246,11 @@ impl TerminalView {
             // leak its keystrokes into the shell running in this terminal.
             return;
         }
+        // Physical keys belong to copy mode before PTY encoding. Explicit
+        // terminal.send_key commands still go to the program through send_key_event.
+        if self.handle_copy_mode_key(ev, cx) {
+            return;
+        }
         if self.send_key_event(ev, false, cx) {
             cx.stop_propagation();
         }
@@ -1260,6 +1272,7 @@ impl TerminalView {
 
     fn scroll(&mut self, ev: &ScrollEvent, _w: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        if self.handle_copy_mode_scroll(ev, cx) { return; } // Fork hook: never leak scroll to PTY in copy mode.
         let mut g = self.grid.borrow_mut();
         let steps = scroll_delta_steps(&mut self.scrolled, ev.delta, ev.touch_phase, g.cell, g.vt.cols, g.vt.rows, crate::settings::get().terminal_scroll_speed);
         let n = steps.y.unsigned_abs() as usize;
@@ -1335,6 +1348,7 @@ impl TerminalView {
     /// Sends a mouse event to a program that tracks the mouse. Returns whether it did
     /// (shift keeps the mouse for Herdr: selecting, the menu).
     fn mouse(&mut self, action: GhosttyMouseAction, button: Option<MouseButton>, pos: Point<Pixels>, mods: Modifiers) -> bool {
+        if self.copy_mode.is_some() { return false; } // Fork hook: never send mouse input to PTY in copy mode.
         let mut g = self.grid.borrow_mut();
         if !track_mouse_button(&mut g.buttons_down, action, button) {
             return false;
@@ -2864,7 +2878,7 @@ fn paint_size_hatch(pane: Bounds<Pixels>, content: Bounds<Pixels>, window: &mut 
     }
 }
 
-fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
+fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, copy_cursor: Option<vt::CellPosition>, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
         BelowBackground,
@@ -2915,6 +2929,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
+    let copy_cursor_vp = copy_mode::project_cursor(&g.vt, copy_cursor); // Fork hook.
     drop(g);
 
     window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
@@ -3116,8 +3131,14 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
 
     paint_images(ImageLayer::AboveText, window);
 
-    if let Some(cur) = frame.cursor {
-        let (x, y) = (cur.x as usize, cur.y as usize);
+    // Both cursors need the same bidi mapping and wide-cell geometry.
+    // Scrolling the copy cursor offscreen must keep the program cursor hidden.
+    let cursor = if copy_cursor.is_some() {
+        copy_cursor_vp.map(|(x, y)| (x, y, CursorShape::Block, crate::settings::color("accent")))
+    } else {
+        frame.cursor.map(|cur| (cur.x as usize, cur.y as usize, cur.shape, hsla(cur.color)))
+    };
+    if let Some((x, y, shape, color)) = cursor {
         // The cursor stays on its logical cell, wherever that shows.
         let shown = visual_row(y);
         let (x, row) = match &shown {
@@ -3126,16 +3147,15 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         };
         let wide = row.and_then(|r| r.get(x)).is_some_and(|c| c.wide);
         let w = cell.width * if wide { 2.0 } else { 1.0 };
-        let color = hsla(cur.color);
         let p = at(x, y);
-        match (focused, cur.shape) {
+        match (focused || copy_cursor.is_some(), shape) {
             (true, CursorShape::Block) => {
                 window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
                 if let Some(c) = row.and_then(|r| r.get(x)).filter(|c| !c.text.is_empty()) {
                     let run = TextRun {
                         len: c.text.len(),
                         font: cell_font(c.bold, c.italic),
-                        color: hsla(frame.bg),
+                        color: if copy_cursor.is_some() { crate::settings::color("accent_foreground") } else { hsla(frame.bg) },
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -3230,7 +3250,7 @@ impl EntityInputHandler for TerminalView {
         // While the find field holds the keys, the input-method path must not
         // be a way around that (see `key_down`); with the terminal focused,
         // input methods type into the program as usual.
-        if !self.find_field_focused(window, cx) {
+        if !self.find_field_focused(window, cx) && self.copy_mode.is_none() { // Fork hook.
             self.send(text.as_bytes());
         }
         cx.notify();
@@ -3246,7 +3266,7 @@ impl EntityInputHandler for TerminalView {
     ) {
         // Composition previews stay out of the terminal too while the find
         // field holds the keys; with the terminal focused they show as usual.
-        if self.find_field_focused(window, cx) {
+        if self.find_field_focused(window, cx) || self.copy_mode.is_some() { // Fork hook.
             return;
         }
         self.grid.borrow_mut().marked = (!text.is_empty()).then(|| text.to_owned());
@@ -3321,11 +3341,12 @@ impl Render for TerminalView {
             format!("{} matches", search_progress.total)
         };
         let address = self.address.clone();
+        let (copy_cursor, copy_bar, in_copy_mode) = self.prepare_copy_mode_render(&address, cx); // Fork hook.
 
         div()
             .id(SharedString::from(format!("term-{}", self.address)))
             .track_focus(&self.focus)
-            .key_context("Terminal")
+            .key_context(if in_copy_mode { "TerminalCopyMode" } else { "Terminal" }) // Fork hook.
             .size_full()
             .relative()
             // Below 1, the layout's background shows through (cells a program colors stay solid).
@@ -3345,7 +3366,7 @@ impl Render for TerminalView {
                 }
                 // `send:<text>` bindings from keys.json type into this terminal.
                 match a.id().strip_prefix("send:") {
-                    Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
+                    Some(_) if this.find_field_focused(window, cx) || this.copy_mode.is_some() => cx.stop_propagation(), // Fork hook.
                     Some(text) => this.send(text.as_bytes()),
                     None => cx.propagate(),
                 }
@@ -3388,6 +3409,7 @@ impl Render for TerminalView {
                     return;
                 }
                 drop(g);
+                if this.copy_mode.is_some() { return; } // Fork hook: keep copy-mode selection and PTY intact on click.
                 if this.mouse(GHOSTTY_MOUSE_ACTION_PRESS, Some(ev.button), ev.position, ev.modifiers) {
                     // The program took the click: Herdr's old selection ends, so a copy can't repeat it.
                     this.clear_selection(cx);
@@ -3407,6 +3429,7 @@ impl Render for TerminalView {
                 }
             }))
             .on_mouse_down(MouseButton::Middle, cx.listener(|this, ev: &MouseDownEvent, _, _cx| {
+                if this.copy_mode.is_some() { return; } // Fork hook: block middle-click paste/PTY leak in copy mode.
                 if !this.mouse(GHOSTTY_MOUSE_ACTION_PRESS, Some(ev.button), ev.position, ev.modifiers) {
                     // macOS has no PRIMARY selection, so an unclaimed middle-click does nothing.
                     #[cfg(target_os = "linux")]
@@ -3454,7 +3477,7 @@ impl Render for TerminalView {
                     },
                     move |bounds, (frame, content, foreign), window, cx| {
                         window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
-                            paint_grid(content, &grid_paint, focused, frame, window, cx);
+                            paint_grid(content, &grid_paint, focused, frame, copy_cursor, window, cx);
                         });
                         if foreign {
                             paint_size_hatch(bounds, content, window);
@@ -3516,7 +3539,7 @@ impl Render for TerminalView {
                         });
                         // While focused, the OS input methods (Pinyin, Japanese,
                         // dead keys) type into this terminal.
-                        if terminal_focused {
+                        if terminal_focused && !in_copy_mode { // Fork hook: suspend IME handler while in copy mode.
                             window.handle_input(&input_focus, ElementInputHandler::new(bounds, input_view), cx);
                         }
                     },
@@ -3570,6 +3593,7 @@ impl Render for TerminalView {
                         ),
                 )
             })
+            .when_some(copy_bar, |d, bar| d.child(bar)) // Fork hook: bottom 1-row COPY mode bar.
             .when_some(search_input, |d, input| {
                 d.child(
                     div()
@@ -4970,7 +4994,7 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let grid = self.0.clone();
                 canvas(|_, _, _| {}, move |bounds, _, window, cx| {
-                    paint_grid(bounds, &grid, false, None, window, cx);
+                    paint_grid(bounds, &grid, false, None, None, window, cx);
                 }).size_full()
             }
         }

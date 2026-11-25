@@ -123,6 +123,12 @@ A copy-mode mod can read an attached view with `terminalRows(terminal, from, cou
 It returns up to 128 rows at a time in the same coordinate space as the selection,
 with cell text, wide-character flags, and soft-wrap boundaries.
 
+`terminal.copy_mode {terminal?, action?, key?}` controls this fork's vi copy
+mode. The default action is `toggle`. Use `enter`, `exit`, or `status` explicitly,
+or pass `{"action":"key","key":"v"}` to start a selection while active.
+Use `y` to copy and exit or `c` to open the shadowfax-comment overlay and stay
+in copy mode.
+
 `terminal.search` opens a find bar in the focused terminal. It searches that
 terminal's screen and scrollback; Enter and Shift-Enter move between matches,
 Escape closes the bar while its find field has focus, and each terminal keeps its own query (reopening selects it, so typing replaces it).
