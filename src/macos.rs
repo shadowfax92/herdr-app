@@ -4,7 +4,15 @@ use herdr_shell::action::ShellAction;
 actions!(herdr, [Quit, Hide, HideOthers, ShowAll, Settings]);
 
 pub fn init(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| {
+        // The app action holds the App borrow. Let the window command
+        // present the same asynchronous sheet used for restart and update.
+        if crate::window::lavish::has_reviews() {
+            crate::mods::request(crate::mods::Request::Run { name: "app.quit".into(), args: serde_json::Value::Null });
+            return;
+        }
+        cx.quit();
+    });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());

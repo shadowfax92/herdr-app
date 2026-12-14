@@ -13,6 +13,9 @@ fn walk(dir: &Path, base: &Path, root: &Path, out: &mut Vec<String>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
     entries.sort();
     for p in entries {
+        if p.ends_with("mods/shipyard-lavish") && std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+            continue;
+        }
         if p.is_dir() {
             walk(&p, base, root, out);
         } else {
@@ -38,6 +41,14 @@ fn main() {
     embed(&base, "defaults/mods", "DEFAULT_MODS", "default_mods.rs");
     embed(&base, "defaults/icons", "DEFAULT_ICONS", "default_icons.rs");
     embed(&base, "defaults/frame", "FRAME_MODS", "frame_mods.rs");
+
+    // Fork-only AppKit host, isolated from the cross-platform mod API.
+    #[cfg(target_os = "macos")]
+    {
+        println!("cargo:rerun-if-changed=src/window/lavish.m");
+        cc::Build::new().file("src/window/lavish.m").flag("-fobjc-arc").flag("-fblocks").compile("lavish");
+        println!("cargo:rustc-link-lib=framework=WebKit");
+    }
 
     // Windows takes the window, taskbar and Start menu icon from the program file.
     #[cfg(windows)]

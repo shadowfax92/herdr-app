@@ -131,3 +131,55 @@ fn paste_text_and_selection_text(cx: &mut gpui::TestAppContext) {
         });
     });
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn lavish_from_the_palette_preserves_the_originating_pane() {
+    in_own_process("lavish_dialog");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn lavish_dialog(cx: &mut gpui::TestAppContext) {
+    use serde_json::json;
+    if !running_alone("lavish_dialog") { return; }
+    cx.update(gpui_base::init);
+    let (view, cx) = open_window(cx, "unused", "", json!({
+        "id": "main", "type": "block", "content": { "tab": "active" }
+    }));
+    view.update_in(cx, |this, window, cx| {
+        this.model.add_space("s1", "one", "", crate::model::Tab::new("a", "a", "pa", "t1"));
+        this.sync(window, cx);
+        this.run("mod.open", json!({"name":"shipyard-lavish"}), window, cx);
+    });
+    cx.run_until_parked();
+    let copy = view.update_in(cx, |this, window, _| {
+        let o = this.overlays.last().expect("a dialog without a sidebar");
+        assert_eq!((o.size.width, o.size.height), (0.8, 0.8));
+        assert!(!this.pane_term("pa").unwrap().focus.is_focused(window));
+        let copy = &this.copies[&o.slot];
+        assert!(copy.root.is_some());
+        copy.id
+    });
+    assert!(crate::mods::send_command_to(copy, r#"{"rows":[{"id":"TIDE-24","group":"active","lavish_scope":"aaa"}],"machines":[]}"#));
+    cx.run_until_parked();
+    cx.update(|_, cx| crate::keys::install(Vec::new(), cx));
+    cx.simulate_keystrokes("j k x escape");
+    cx.run_until_parked();
+    view.update_in(cx, |this, window, cx| {
+        assert!(!this.pane_term("pa").unwrap().focus.is_focused(window));
+        assert_eq!(this.overlays.len(), 1, "first Escape clears a nonempty search");
+        // The dialog's native documents survive dismissal. A control
+        // response must never promise an exit before a user could cancel it.
+        super::lavish::TEST_RETAINED.set(true);
+        for name in ["app.quit", "app.restart", "app.update"] {
+            let reply = this.run_as(name, json!({}), false, window, cx);
+            assert!(reply["error"].as_str().is_some_and(|s| s.contains("Lavish")), "{name}: {reply}");
+        }
+        super::lavish::TEST_RETAINED.set(false);
+        this.run_key("tab.close", json!({}), window, cx);
+        assert!(this.overlays.is_empty());
+        assert!(this.pane_term("pa").unwrap().focus.is_focused(window));
+    });
+    assert!(!crate::mods::send_command_to(copy, "{}"));
+}

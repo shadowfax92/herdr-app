@@ -308,6 +308,10 @@ pub fn install(bindings: Vec<KeyBinding>, cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(ESCAPE_HATCH, ShellAction::new("app.reset"), None),
         KeyBinding::new("escape", ShellAction::new("overlay.close"), Some("Overlay")),
+        // Only the isolated WebKit listener knows whether Escape was idle.
+        // Suppress that key alone, leaving user bindings to overlay.close intact.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("escape", NoAction, Some("LavishReview")),
     ]);
     // The menu bar shows the keys it finds when it's built.
     #[cfg(target_os = "macos")]
