@@ -111,13 +111,217 @@ static void setWatcher(NSString *mode, NSInteger opening) {
     assert([[NSJSONSerialization dataWithJSONObject:state options:0 error:nil] writeToFile:@"mode" atomically:YES]);
 }
 
+// A real AppKit event is delivered only to the ordered-out fixture. Use the
+// same narrow gate as the app monitor, without posting to any input queue.
+static NSEvent *press(NSWindow *window, NSString *text, unsigned short code, NSUInteger flags, BOOL repeat) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber context:nil
+        characters:text charactersIgnoringModifiers:text isARepeat:repeat keyCode:code];
+}
+
+static NSMutableArray *messages;
+static void capture(uint64_t copy, const char *json) {
+    assert(copy == host.copyID);
+    assert(!strstr(json, "lavish_url") && !strstr(json, "lavish_binding") && !strstr(json, "private-error"));
+    [messages addObject:[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)]
+        options:0 error:nil]];
+}
+
+static void checkKeyboard(NSWindow *window, SYReview *review) {
+    WKWebView *web = review.web;
+    messages = [NSMutableArray new];
+    host.notify = capture;
+    review.interaction.key = ^(WKScriptMessage *message) { [host webKey:message]; };
+    NSUInteger chord = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    NSEvent *next = press(window, @"\uf701", 125, chord, NO);
+    NSEvent *previous = press(window, @"\uf700", 126, chord, NO);
+    assert(!window.visible && [window makeFirstResponder:window.contentView]);
+    assert([host handleEvent:next] && [messages.lastObject[@"direction"] isEqual:@"next"]);
+    assert([host handleEvent:previous] && [messages.lastObject[@"direction"] isEqual:@"previous"]);
+    assert([host handleEvent:press(window, @"\uf701", 125, chord, YES)] && messages.count == 2);
+    assert(![host handleEvent:press(window, @"\uf701", 125, chord | NSEventModifierFlagShift, NO)]);
+    host.covered = YES;
+    assert(![host handleEvent:next]);
+    host.covered = NO;
+    assert([window makeFirstResponder:web]);
+    checkJS(web, @"document.body.tabIndex=0; document.body.focus();document.activeElement===document.body");
+    host.waiting = @"pending";
+    assert(![host handleEvent:next] && !host.waiting && [host.anchor isEqual:@"pending"]);
+    [web keyDown:next];
+    waitFor(^BOOL{ return [messages.lastObject[@"anchor"] isEqual:@"pending"]; });
+    assert([messages.lastObject[@"direction"] isEqual:@"next"]);
+    [messages removeAllObjects];
+    // The page owns selection, editors, commands, composition and modals.
+    // Drain the WebKit queue with a script after each refusal.
+    for (NSString *setup in @[
+        @"document.querySelector('textarea').focus()",
+        @"document.body.focus();getSelection().selectAllChildren(document.querySelector('a'))",
+        @"getSelection().removeAllRanges();document.body.insertAdjacentHTML('beforeend','<span id=modeBadge>NORMAL [g]</span>')",
+        @"modeBadge.textContent='INSERT'",
+        @"modeBadge.textContent='NORMAL';document.body.insertAdjacentHTML('beforeend','<div role=dialog></div>')",
+        @"document.querySelector('[role=dialog]').remove();window.addEventListener('keydown',e=>e.preventDefault(),{once:true,capture:true})"
+    ]) {
+        checkJS(web, [setup stringByAppendingString:@";true"]);
+        [web keyDown:next];
+        checkJS(web, @"true");
+        assert(!messages.count);
+    }
+    checkJS(web, @"document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',ctrlKey:true,metaKey:true,bubbles:true}));true");
+    assert(!messages.count);
+    host.target = @"second";
+    NSEvent *escape = press(window, @"\033", 53, 0, NO);
+    assert(![host handleEvent:escape] && !host.target);
+    [web keyDown:escape];
+    checkJS(web, @"true");
+    assert(messages.count == 1 && [messages.lastObject[@"cancelled"] boolValue]);
+    assert([host handleEvent:press(window, @"l", 37, NSEventModifierFlagCommand, NO)]);
+    assert([messages.lastObject[@"search"] boolValue]);
+    assert([host handleEvent:press(window, @"w", 13, NSEventModifierFlagCommand, NO)]);
+    assert([messages.lastObject[@"dismiss"] boolValue] && host.pool.count == 1);
+    [host show:review];
+    assert(simulateGPUIFrame(web) && hasKeyboard(web));
+}
+
+// The worker has no AppKit state. Replay valid and malformed producer rows
+// here, including a binding swap while an activation is awaiting verification.
+static NSDictionary *snapshot(NSArray *rows, NSArray *machines) {
+    return @{@"schema":@"shipyard.bearings.v1", @"needs_you":@[], @"active":rows, @"snoozed":@[],
+             @"recently_done":@[], @"dismissed":@[], @"machines":machines};
+}
+
+static void checkCatalog(NSDictionary *row) {
+    NSString *scope = row[@"lavish_scope"];
+    NSMutableDictionary *newer = [row mutableCopy];
+    newer[@"lavish_updated_at"] = @"2026-04-01T10:00:00Z";
+    newer[@"agent"] = @"astra";
+    newer[@"title"] = @[@"/private-error"];
+    newer[@"secret"] = @"private-error";
+    NSMutableDictionary *other = [newer mutableCopy];
+    other[@"id"] = @"OTHER";
+    SYCatalog *catalog = [SYCatalog new];
+    assert(![catalog decode:@{} previous:nil]);
+    assert(![catalog decode:snapshot(@[NSNull.null], @[]) previous:nil]);
+    assert([catalog decode:snapshot(@[newer, row, @{@"id":@"EMPTY"}], @[]) previous:nil]);
+    assert(catalog.rows.count == 1 && [catalog.rows[0][@"agent"] isEqual:@"astra"]);
+    assert(!catalog.rows[0][@"lavish_url"] && !catalog.rows[0][@"secret"] && !catalog.rows[0][@"title"]);
+    assert([catalog decode:snapshot(@[row, other, newer], @[]) previous:nil]);
+    assert(!catalog.lookup.count && ![catalog accepts:row]);
+    newer[@"machine"] = @"mini";
+    newer[@"lavish_url"] = @"http://127.0.0.1:8000/remote/mini/session/61abcdef01234567";
+    NSDictionary *machine = @{@"name":@"mini", @"lavish_binding":scope};
+    assert([catalog decode:snapshot(@[newer], @[machine]) previous:nil]);
+    assert(catalog.lookup.count == 1 && !catalog.rows[0][@"lavish_binding"]);
+    NSMutableDictionary *down = [machine mutableCopy];
+    down[@"error"] = @"private-error";
+    SYCatalog *offline = [SYCatalog new];
+    assert([offline decode:snapshot(@[], @[down]) previous:catalog]);
+    assert(!offline.lookup.count && [offline.rows[0][@"offline"] boolValue]);
+    SYCatalog *next = [SYCatalog new];
+    assert([next decode:snapshot(@[], @[machine]) previous:offline]);
+    assert(!next.rows.count);
+    down[@"lavish_binding"] = [scope stringByReplacingOccurrencesOfString:@"b" withString:@"c"];
+    assert([next decode:snapshot(@[], @[down]) previous:offline]);
+    assert(!next.rows.count && ![next accepts:catalog.lookup[scope]]);
+    assert([next decode:snapshot(@[], @[]) previous:catalog]);
+    assert(![next accepts:catalog.lookup[scope]]);
+    catalog.observed = NSDate.date.timeIntervalSince1970;
+    catalog.started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    assert(catalog.recent);
+    catalog.observed -= 31;
+    assert(!catalog.recent);
+    catalog.observed += 32;
+    assert(!catalog.recent);
+}
+
+// Drive the public mount/request boundary with an isolated catalog worker.
+// A mount may share a read, but cannot inherit the previous copy's intent.
+static void checkRequests(NSWindow *window, NSDictionary *row) {
+    NSString *root = NSFileManager.defaultManager.currentDirectoryPath;
+    NSString *path = [root stringByAppendingPathComponent:@"install.json"];
+    NSString *crew = [root stringByAppendingPathComponent:@"fixture-crew"];
+    NSString *command = @"#!/bin/sh\nexec /bin/cat snapshot\n";
+    assert([command writeToFile:crew atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert([NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0700} ofItemAtPath:crew error:nil]);
+    NSDictionary *install = @{@"mod":@"shipyard-status", @"home":root, @"root":root, @"crew":crew};
+    NSData *valid = [NSJSONSerialization dataWithJSONObject:snapshot(@[row], @[]) options:0 error:nil];
+    assert([valid writeToFile:@"snapshot" atomically:YES]);
+    assert([[NSJSONSerialization dataWithJSONObject:install options:0 error:nil] writeToFile:path atomically:YES]);
+    messages = [NSMutableArray new];
+    void *parent = (__bridge void *)window.contentView;
+    NSString *scope = row[@"lavish_scope"];
+    sy_mount(parent, 7, path.UTF8String, capture, false, false);
+    sy_request(7, "present", scope.UTF8String);
+    uint64_t generation = host.snapshot;
+    assert(host.desired && host.reading);
+    sy_request(7, "initial", "");
+    assert(host.snapshot == generation);
+    sy_mount(parent, 0, path.UTF8String, capture, false, false);
+    sy_mount(parent, 8, path.UTF8String, capture, false, false);
+    sy_request(8, "initial", "");
+    assert(host.snapshot == generation && !host.desired);
+    waitFor(^BOOL{ return !host.reading; });
+    assert(host.catalog.recent && !host.target && !host.pool.count);
+
+    sy_request(8, "present", scope.UTF8String);
+    SYReview *first = host.provisional;
+    assert(first && !host.reading);
+    sy_request(8, "cancel", "");
+    sy_request(8, "open", scope.UTF8String);
+    assert(first.cancelled && host.provisional && host.provisional != first);
+    // The new lookup revokes a target even before the picker consumes it.
+    SYCatalog *empty = [SYCatalog new];
+    assert([empty decode:snapshot(@[], @[]) previous:host.catalog]);
+    SYReview *second = host.provisional;
+    [host commit:empty];
+    assert(second.cancelled && !host.target && !host.pool.count);
+
+    sy_request(8, "refresh", "");
+    sy_request(8, "browser", scope.UTF8String);
+    assert(host.trailing && host.desired);
+    sy_request(8, "cancel", "");
+    waitFor(^BOOL{ return !host.reading; });
+    assert(host.snapshot == generation + 1 && !host.trailing && !host.desired);
+    host.catalog.observed -= 31;
+    sy_request(8, "open", scope.UTF8String);
+    assert(host.desired && !host.target);
+    sy_mount(parent, 8, path.UTF8String, capture, false, true);
+    waitFor(^BOOL{ return !host.reading; });
+    assert(!host.target && !host.desired && !host.visible);
+    sy_mount(parent, 8, path.UTF8String, capture, false, false);
+    assert([@"{" writeToFile:@"snapshot" atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    sy_request(8, "refresh", "");
+    waitFor(^BOOL{ return !host.reading; });
+    assert(host.catalogError && host.catalog.rows.count == 1);
+    sy_request(8, "open", scope.UTF8String);
+    assert(host.desired && !host.provisional);
+    waitFor(^BOOL{ return !host.reading; });
+    assert(!host.desired && !host.visible);
+    assert([valid writeToFile:@"snapshot" atomically:YES]);
+    sy_request(8, "refresh", "");
+    waitFor(^BOOL{ return !host.reading; });
+    assert(!host.catalogError && host.catalog.recent);
+    sy_request(8, "open", scope.UTF8String);
+    assert(host.provisional);
+    assert([@"{}" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    sy_request(8, "refresh", "");
+    assert(!host.catalog && !host.provisional && !host.visible);
+    sy_mount(parent, 0, path.UTF8String, capture, false, false);
+    [NSEvent removeMonitor:host.keyMonitor];
+    [NSNotificationCenter.defaultCenter removeObserver:host.resignObserver];
+    host = nil;
+}
+
 static void checkWebKit(NSString *origin, NSDictionary *row) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
     [NSApp finishLaunching];
     TestWindow *window = [[TestWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1200, 900)
-        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:YES];
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
     window.contentView = [TestParent new];
+    NSMutableDictionary *fixture = [row mutableCopy];
+    fixture[@"lavish_url"] = [origin stringByAppendingString:@"/session/61abcdef01234567"];
+    setWatcher(@"initial", 1);
+    checkRequests(window, fixture);
     host = [SYHost new];
     host.parent = window.contentView;
     host.copyID = 1;
@@ -128,15 +332,15 @@ static void checkWebKit(NSString *origin, NSDictionary *row) {
     host.installation = @{@"mod":@"shipyard-status", @"home":host.home, @"root":host.home, @"crew":@"/usr/bin/false"};
     assert([[NSJSONSerialization dataWithJSONObject:host.installation options:0 error:nil]
         writeToFile:host.installPath atomically:YES]);
-    NSMutableDictionary *local = [row mutableCopy];
-    local[@"lavish_url"] = [origin stringByAppendingString:@"/session/61abcdef01234567"];
-    RedrawReview *r = [[RedrawReview alloc] initWithRow:local];
+    RedrawReview *r = [[RedrawReview alloc] initWithRow:fixture];
     if (@available(macOS 12.0, *)) {
         assert([r supportsVerifiedReload]);
     } else {
         return;
     }
     host.pool[row[@"lavish_scope"]] = r;
+    host.catalog = [SYCatalog new];
+    host.subscribed = YES;
     r.host = host;
     setWatcher(@"initial", 1);
     __block BOOL loaded = NO;
@@ -163,6 +367,7 @@ static void checkWebKit(NSString *origin, NSDictionary *row) {
 
     [host show:r];
     assert(simulateGPUIFrame(web) && hasKeyboard(web));
+    checkKeyboard(window, r);
     checkJS(web, @"window.marker=true; sessionStorage.draft=document.querySelector('textarea').value='unsent'; true");
     for (NSString *mode in @[@"drift", @"wrong", @"bad-bootstrap", @"pinned", @"again", @"search", @"unfocused"]) {
         NSInteger previous = r.opening;
@@ -245,6 +450,7 @@ int main(int argc, char **argv) {
         assert(![r externalDestination:@"https://example.org/%25361abcdef01234567"]);
         assert(![r externalDestination:@"https://example.org/%2561abcdef01234567"]);
 
+        checkCatalog(row);
         checkCompatibility(row, YES);
         checkCompatibility(row, NO);
         assert(argc == 2);

@@ -32,6 +32,7 @@ struct Surface {
 }
 
 unsafe extern "C" {
+    fn sy_prime(path: *const c_char);
     fn sy_surface(copy: u64, focus: *mut bool) -> *mut c_void;
     fn sy_on_unverified(detach: extern "C" fn(*mut c_void));
     fn sy_cancel_reload_focus();
@@ -133,6 +134,43 @@ fn review_keys() -> Div {
 }
 
 impl AppWindow {
+    /// Give the panel's own shorter startup read a head start. An explicit
+    /// open during this grace period wins and suppresses the speculative read.
+    pub(super) fn prime_lavish(&self, window: &mut Window, cx: &mut Context<Self>) {
+        thread_local! { static SCHEDULED: Cell<bool> = const { Cell::new(false) }; }
+        if SCHEDULED.get()
+            || !window.is_visible()
+            || HasWindowHandle::window_handle(window).is_err()
+        {
+            return;
+        }
+        SCHEDULED.set(true);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = this.update_in(cx, |this, window, _| {
+                if !window.is_visible()
+                    || !this.visible().1.iter().any(|(slot, inst)| {
+                        inst.name == "shipyard-status"
+                            && this
+                                .copies
+                                .get(slot)
+                                .is_some_and(|copy| copy.root.is_some())
+                    })
+                {
+                    return;
+                }
+                let record = mods::mods_dir().join("shipyard-status/.shipyard.json");
+                if let Ok(path) = CString::new(record.as_os_str().as_bytes()) {
+                    // SAFETY: the main queue copies the path before starting the worker.
+                    unsafe { sy_prime(path.as_ptr()) };
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn lavish_escape(&self) -> bool {
         let Some(overlay) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()) else {
             return false;

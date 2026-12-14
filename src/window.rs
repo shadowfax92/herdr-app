@@ -1844,6 +1844,8 @@ impl AppWindow {
         }
         let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
         for (slot, inst) in want {
+            #[cfg(target_os = "macos")]
+            let panel = inst.name == "shipyard-status";
             if !self.copies.contains_key(&slot) {
                 let copy = self.load(inst, window, cx);
                 if slot.starts_with("float:")
@@ -1852,6 +1854,10 @@ impl AppWindow {
                     root.update(cx, |r, cx| r.set_fit_content(true, cx));
                 }
                 self.copies.insert(slot, copy);
+            }
+            #[cfg(target_os = "macos")]
+            if panel {
+                self.prime_lavish(window, cx);
             }
         }
         self.publish_shown_copies();
