@@ -4502,7 +4502,7 @@ impl AppWindow {
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             #[cfg(target_os = "macos")]
-            Request::Lavish { sender, action, scope } => self.lavish_request(sender, &action, &scope, window, cx),
+            Request::Lavish { sender, action, scope, intent } => self.lavish_request(sender, &action, &scope, intent, window, cx),
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),

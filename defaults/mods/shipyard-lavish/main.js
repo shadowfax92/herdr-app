@@ -96,7 +96,7 @@ export default class Lavish extends View {
       const text = this.input.value();
       if (text === this.inputText) return;
       this.inputText = text;
-      this.cancel();
+      this.cancel(true);
       this.headerAction = null;
       this.reports.filter(text.trim().toLowerCase());
       this.select(this.reports.eligible[0]);
@@ -104,7 +104,7 @@ export default class Lavish extends View {
       cx.notify();
     });
     this.input.on("submit", (e, cx) => {
-      if (!e.shift && !e.secondary) this.pick(this.highlight);
+      if (!e.shift && !e.secondary && !host.lavishComposing?.()) this.pick(this.highlight);
       cx.notify();
     });
     if (checking()) return;
@@ -131,8 +131,8 @@ export default class Lavish extends View {
     send(verb);
   }
 
-  cancel() {
-    if (this.pending || this.external) send("cancel");
+  cancel(supersede = false) {
+    if (supersede || this.pending || this.external) send("cancel");
     this.pending = this.external = this.status = null;
     this.direct = false;
   }
@@ -166,6 +166,11 @@ export default class Lavish extends View {
   }
 
   receive(msg) {
+    // The same scope can be selected twice with another intent between
+    // them. Check at dequeue time, after any intervening local gesture.
+    // Retained metadata still describes real views even if focus moved on.
+    const current = msg.intent == null || host.lavishCurrent?.(msg.intent, msg.input || 0) !== false;
+    if (!current && !msg.retained) return;
     if (msg.dismiss) return this.dismiss();
     if (msg.escape) return this.escape();
     if (msg.direction) return this.navigate(msg.direction === "next" ? 1 : -1, msg);
@@ -187,7 +192,10 @@ export default class Lavish extends View {
     if (msg.search) {
       this.headerAction = null;
       this.searching = true;
-      this.cancel();
+      // The host already cancelled the switch. Echoing a cancellation here
+      // would race the following capacity or browser offer on the same queue.
+      this.pending = this.external = this.status = null;
+      this.direct = false;
       this.input.focus();
       this.input.set_selected_range({ start: 0, end: this.input.value().length });
     }
@@ -204,9 +212,9 @@ export default class Lavish extends View {
     if (msg.retained) {
       this.visible = msg.visible;
       this.compact = msg.compact;
-      this.searching = msg.searching;
+      if (current) this.searching = msg.searching;
       this.reports.retain(msg.retained);
-      if (msg.restored || (this.visible && this.pending === this.visible && msg.activated)) {
+      if (current && (msg.restored || (this.visible && this.pending === this.visible && msg.activated))) {
         this.pending = this.external = this.status = null;
         this.direct = false;
         if (this.reports.indices.has(this.visible)) this.select(this.visible);
@@ -289,7 +297,7 @@ export default class Lavish extends View {
 
   key(e, cx) {
     const m = e.modifiers;
-    if (m.platform || m.control || m.alt || (m.shift && e.key !== "tab") || e.isComposing) return;
+    if (m.platform || m.control || m.alt || (m.shift && e.key !== "tab") || host.lavishComposing?.()) return;
     if (e.key === "tab") {
       if (this.pending) this.cancel();
       const cycle = ["search", ...this.actions().keys()];

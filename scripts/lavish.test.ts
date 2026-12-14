@@ -58,7 +58,7 @@ function popup(initial: any[] = [remote, local]) {
   const handlers: Record<string, () => void> = {};
   const cx = { notify() {}, focus_handle() { return { focus() {} }; }, stop_propagation() {} };
   const input = {
-    text: "", focus() {}, set_selected_range() {},
+    text: "", focused: 0, marked: false, focus() { this.focused++; }, set_selected_range() {},
     value() { return this.text; },
     set_value(value: string) { this.text = value; handlers.change(); },
     on(name: string, f: any) { handlers[name] = () => f({}, cx); }
@@ -68,6 +68,8 @@ function popup(initial: any[] = [remote, local]) {
     host: {
       props: () => ({overlay: "lavish"}), checking: () => true, closeOverlay: (id: string) => actions.push(["close", id]),
       lavishRequest(name: string, scope: string) { actions.push([name, scope]); },
+      lavishCurrent(intent: number) { return intent === actions.length; },
+      lavishComposing() { return input.marked; },
     },
     InputState: { new: () => input }, VirtualListScrollHandle: { new: () => ({ scroll_to_item() {}, offset: () => ({y: 0}), viewport_size: () => ({height: 320}) }) },
   };
@@ -211,4 +213,45 @@ test("case and whitespace edits cancel a pending selection even when the matches
     expect(actions.at(-1)).toEqual(["cancel", ""]);
     expect(view.highlight).toBe(remote.lavish_scope);
   }
+});
+
+test("A to B to A ignores queued focus, cancel, success and capacity replies for the first A", () => {
+  const { view, input, actions } = popup();
+  const a = local.lavish_scope;
+  view.pick(a);
+  view.pick(remote.lavish_scope);
+  view.pick(a);
+  for (const reply of [
+    {search: true}, {cancelled: true}, {full: a, scope: a}, {fallback: a, scope: a},
+    {error: "changed", invalid: true}, {direction: "next"}, {dismiss: true},
+    {retained: [{...local,slot:1}], visible: a, activated: true, searching: false}
+  ]) {
+    view.receive({intent: 1, ...reply});
+    expect(view.pending).toBe(a);
+    expect(view.highlight).toBe(a);
+    expect(view.external).toBeNull();
+  }
+  expect(input.focused).toBe(0);
+  expect(view.searching).toBe(true);
+  expect(actions).toHaveLength(3);
+  view.receive({intent: 3, search: true});
+  view.receive({intent: 3, full: a, scope: a});
+  expect(view.external).toBe(a);
+  expect(input.focused).toBe(1);
+  expect(actions).toHaveLength(3);
+});
+
+test("a key that began with marked text cannot navigate, submit, move focus or dismiss", () => {
+  const {view, input, actions, submit, cx} = popup();
+  input.marked = true;
+  for (const key of ["up", "down", "tab", "escape"]) {
+    view.key({key, modifiers: {}}, cx);
+    expect(view.highlight).toBe(remote.lavish_scope);
+    expect(view.headerAction).toBeFalsy();
+  }
+  submit();
+  expect(actions).toHaveLength(0);
+  input.marked = false;
+  submit();
+  expect(actions).toEqual([["open", remote.lavish_scope]]);
 });

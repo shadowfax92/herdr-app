@@ -170,6 +170,9 @@ fn lavish_dialog(cx: &mut gpui::TestAppContext) {
     ]});
     assert!(crate::mods::send_command_to(copy, &rows.to_string()));
     assert!(crate::mods::send_command_to(copy, r#"{"direction":"next"}"#));
+    // No native host owns this test window. A tagged reply from an old
+    // installation must fail the private synchronous check at dequeue.
+    assert!(crate::mods::send_command_to(copy, r#"{"intent":42,"cancelled":true}"#));
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     view.update_in(cx, |this, window, cx| {

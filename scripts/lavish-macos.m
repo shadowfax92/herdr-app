@@ -59,9 +59,11 @@ static void checkJS(WKWebView *web, NSString *script) {
 - (BOOL)isKeyWindow { return YES; }
 @end
 @interface TestParent : NSView
+@property BOOL marked;
 @end
 @implementation TestParent
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)hasMarkedText { return self.marked; }
 @end
 
 static void ignoreMessage(uint64_t copy, const char *json) { (void)copy; (void)json; }
@@ -127,16 +129,78 @@ static void capture(uint64_t copy, const char *json) {
         options:0 error:nil]];
 }
 
+// Hold the actual isolated-world replies at the last asynchronous boundary.
+// A late key can have the same sender, action and document as the latest one.
+static void checkDelayedKeys(NSWindow *window, SYReview *review, NSUInteger chord) {
+    WKWebView *web = review.web;
+    NSMutableArray<WKScriptMessage *> *held = [NSMutableArray new];
+    review.interaction.key = ^(WKScriptMessage *message) { [held addObject:message]; };
+    [messages removeAllObjects];
+    NSEvent *escape = press(window, @"\033", 53, 0, NO);
+    host.waiting = @"second";
+    assert(![host handleEvent:escape]);
+    [web keyDown:escape];
+    assert(![host handleEvent:press(window, @"t", 17, 0, NO)]);
+    checkJS(web, @"true");
+    for (WKScriptMessage *reply in held) [host webKey:reply];
+    assert(messages.count == 1 && [messages.firstObject[@"cancelled"] boolValue]);
+    [messages removeAllObjects];
+    [held removeAllObjects];
+
+    for (NSEvent *key in @[press(window, @"\033", 53, 0, NO), press(window, @"\uf701", 125, chord, NO)]) {
+        assert(![host handleEvent:key]);
+        [web keyDown:key];
+        waitFor(^BOOL{ return held.count == 1; });
+        assert(![host handleEvent:press(window, @"t", 17, 0, NO)]);
+        [host webKey:held.firstObject];
+        assert(!messages.count);
+        [held removeAllObjects];
+    }
+    for (NSInteger i = 0; i < 6; i++) {
+        NSEvent *next = press(window, @"\uf701", 125, chord, NO);
+        assert(![host handleEvent:next]);
+        [web keyDown:next];
+    }
+    waitFor(^BOOL{ return held.count == 6; });
+    [host webKey:held.firstObject];
+    assert(!messages.count);
+    [host webKey:held.lastObject];
+    [host webKey:held.lastObject];
+    assert(messages.count == 1 && [messages.lastObject[@"direction"] isEqual:@"next"]);
+    NSDictionary *reply = messages.lastObject;
+    assert(sy_current(1, host.intent, [reply[@"input"] unsignedLongLongValue]));
+    assert(![host handleEvent:press(window, @"t", 17, 0, NO)]);
+    assert(!sy_current(1, host.intent, [reply[@"input"] unsignedLongLongValue]));
+    [held removeAllObjects];
+    [messages removeAllObjects];
+    NSEvent *next = press(window, @"\uf701", 125, chord, NO);
+    assert(![host handleEvent:next]);
+    uint64_t once = host.input;
+    assert(![host handleEvent:next] && host.input == once);
+    [web keyDown:next];
+    waitFor(^BOOL{ return held.count == 1; });
+    host.presentation++;
+    [host webKey:held.firstObject];
+    assert(!messages.count);
+}
+
 static void checkKeyboard(NSWindow *window, SYReview *review) {
     WKWebView *web = review.web;
     messages = [NSMutableArray new];
     host.notify = capture;
-    review.interaction.key = ^(WKScriptMessage *message) { [host webKey:message]; };
     NSUInteger chord = NSEventModifierFlagControl | NSEventModifierFlagCommand;
     NSEvent *next = press(window, @"\uf701", 125, chord, NO);
     NSEvent *previous = press(window, @"\uf700", 126, chord, NO);
     assert(!window.visible && [window makeFirstResponder:window.contentView]);
+    TestParent *parent = (TestParent *)window.contentView;
+    parent.marked = YES;
+    assert(![host handleEvent:press(window, @"\r", 36, 0, NO)]);
+    parent.marked = NO;
+    assert(sy_composing(1));
+    uint64_t queued = sy_reserve(1, "pending");
     assert([host handleEvent:next] && [messages.lastObject[@"direction"] isEqual:@"next"]);
+    assert(!sy_current(1, queued, 0));
+    assert(!sy_composing(1));
     assert([host handleEvent:previous] && [messages.lastObject[@"direction"] isEqual:@"previous"]);
     assert([host handleEvent:press(window, @"\uf701", 125, chord, YES)] && messages.count == 2);
     assert(![host handleEvent:press(window, @"\uf701", 125, chord | NSEventModifierFlagShift, NO)]);
@@ -145,6 +209,8 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
     host.covered = NO;
     assert([window makeFirstResponder:web]);
     checkJS(web, @"document.body.tabIndex=0; document.body.focus();document.activeElement===document.body");
+    checkDelayedKeys(window, review, chord);
+    review.interaction.key = ^(WKScriptMessage *message) { [host webKey:message]; };
     host.waiting = @"pending";
     assert(![host handleEvent:next] && !host.waiting && [host.anchor isEqual:@"pending"]);
     [web keyDown:next];
@@ -162,6 +228,8 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
         @"document.querySelector('[role=dialog]').remove();window.addEventListener('keydown',e=>e.preventDefault(),{once:true,capture:true})"
     ]) {
         checkJS(web, [setup stringByAppendingString:@";true"]);
+        next = press(window, @"\uf701", 125, chord, NO);
+        assert(![host handleEvent:next]);
         [web keyDown:next];
         checkJS(web, @"true");
         assert(!messages.count);
@@ -300,8 +368,39 @@ static void checkRequests(NSWindow *window, NSDictionary *row) {
     sy_request(8, "refresh", "");
     waitFor(^BOOL{ return !host.reading; });
     assert(!host.catalogError && host.catalog.recent);
+    uint64_t a = sy_reserve(8, scope.UTF8String);
+    [host offerBrowser:scope reason:@"full"];
+    NSDictionary *offer = messages.lastObject;
+    assert([offer[@"intent"] unsignedLongLongValue] == a && [offer[@"full"] isEqual:scope]);
+    uint64_t b = sy_reserve(8, "other");
+    uint64_t retry = sy_reserve(8, scope.UTF8String);
+    assert(!sy_current(8, a, 0) && !sy_current(8, b, 0) && sy_current(8, retry, 0));
+    assert(!sy_current(7, retry, 0));
     sy_request(8, "open", scope.UTF8String);
     assert(host.provisional);
+
+    // Detect the new installation at the verification callback itself.
+    // Keep the old view for explicit draft recovery, never as a new route.
+    NSMutableDictionary *draftRow = [row mutableCopy];
+    NSString *draft = [@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    draftRow[@"lavish_scope"] = draft;
+    SYReview *retained = [[SYReview alloc] initWithRow:draftRow];
+    retained.slot = 1;
+    host.pool[draft] = retained;
+    SYReview *loading = host.provisional;
+    NSMutableDictionary *replacement = [install mutableCopy];
+    replacement[@"home"] = [root stringByAppendingPathComponent:@"other"];
+    assert([[NSJSONSerialization dataWithJSONObject:replacement options:0 error:nil] writeToFile:path atomically:YES]);
+    assert(![host canFinish:loading revision:host.revision]);
+    assert(loading.cancelled && !host.catalog && !host.provisional && !host.visible && !host.reading);
+    assert([messages[messages.count-2][@"reset"] boolValue]);
+    assert([messages.lastObject[@"retained"][0][@"replaced"] boolValue]);
+    sy_request(8, "open", scope.UTF8String);
+    assert(!host.target && !host.waiting && !host.visible);
+    sy_request(8, "return", draft.UTF8String);
+    assert([host.visible isEqual:draft] && host.pool[draft] == retained);
+    [host.pool removeAllObjects];
+    host.visible = nil;
     assert([@"{}" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     sy_request(8, "refresh", "");
     assert(!host.catalog && !host.provisional && !host.visible);
