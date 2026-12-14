@@ -32,6 +32,7 @@ struct Surface {
 }
 
 unsafe extern "C" {
+    fn sy_prime(path: *const c_char);
     fn sy_surface(copy: u64, focus: *mut bool) -> *mut c_void;
     fn sy_on_unverified(detach: extern "C" fn(*mut c_void));
     fn sy_cancel_reload_focus();
@@ -45,6 +46,36 @@ unsafe extern "C" {
         covered: bool,
     );
     fn sy_request(copy: u64, action: *const c_char, scope: *const c_char);
+    fn sy_reserve(copy: u64, selection: *const c_char) -> u64;
+    fn sy_current(copy: u64, intent: u64, input: u64) -> bool;
+    fn sy_composing(copy: u64) -> bool;
+}
+
+// These synchronous, picker-only calls run on GPUI's main thread. Keep
+// catalog reads independent of selection changes in either message queue.
+pub(crate) fn reserve(copy: u64, action: &str, scope: &str) -> u64 {
+    let selection = match action {
+        "open" | "return" | "browser" => CString::new(scope).ok(),
+        "cancel" | "search" | "release" => None,
+        _ => return 0,
+    };
+    // SAFETY: the host copies the optional selection before returning.
+    unsafe {
+        sy_reserve(
+            copy,
+            selection.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        )
+    }
+}
+
+pub(crate) fn current(copy: u64, intent: u64, input: u64) -> bool {
+    // SAFETY: reads main-thread counters without reentering the mod.
+    unsafe { sy_current(copy, intent, input) }
+}
+
+pub(crate) fn composing(copy: u64) -> bool {
+    // SAFETY: reads the event monitor's snapshot, never calls into GPUI.
+    unsafe { sy_composing(copy) }
 }
 
 // GPUI's test platform has no NSWindow. Inject only the native pool's
@@ -133,12 +164,50 @@ fn review_keys() -> Div {
 }
 
 impl AppWindow {
+    /// Give the panel's own shorter startup read a head start. An explicit
+    /// open during this grace period wins and suppresses the speculative read.
+    pub(super) fn prime_lavish(&self, window: &mut Window, cx: &mut Context<Self>) {
+        thread_local! { static SCHEDULED: Cell<bool> = const { Cell::new(false) }; }
+        if SCHEDULED.get()
+            || !window.is_visible()
+            || HasWindowHandle::window_handle(window).is_err()
+        {
+            return;
+        }
+        SCHEDULED.set(true);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let _ = this.update_in(cx, |this, window, _| {
+                if !window.is_visible()
+                    || !this.visible().1.iter().any(|(slot, inst)| {
+                        inst.name == "shipyard-status"
+                            && this
+                                .copies
+                                .get(slot)
+                                .is_some_and(|copy| copy.root.is_some())
+                    })
+                {
+                    return;
+                }
+                let record = mods::mods_dir().join("shipyard-status/.shipyard.json");
+                if let Ok(path) = CString::new(record.as_os_str().as_bytes()) {
+                    // SAFETY: the main queue copies the path before starting the worker.
+                    unsafe { sy_prime(path.as_ptr()) };
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn lavish_escape(&self) -> bool {
         let Some(overlay) = self.overlays.iter().rev().find(|o| o.kind.modal_keys()) else {
             return false;
         };
         self.copies.get(&overlay.slot).is_some_and(|copy| {
-            copy.inst.name == MOD && mods::send_command_to(copy.id, r#"{"escape":true}"#)
+            copy.inst.name == MOD
+                && (composing(copy.id) || mods::send_command_to(copy.id, r#"{"escape":true}"#))
         })
     }
 
@@ -263,6 +332,7 @@ impl AppWindow {
         sender: Option<u64>,
         action: &str,
         scope: &str,
+        intent: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -272,7 +342,10 @@ impl AppWindow {
             self.run("mod.open", json!({"name": MOD}), window, cx);
         }
         let copy = self.sync_lavish(window, cx);
-        if copy == 0 || sender.is_some_and(|id| id != copy) {
+        if copy == 0
+            || sender.is_some_and(|id| id != copy)
+            || (intent != 0 && !current(copy, intent, 0))
+        {
             return;
         }
         if !scope.is_empty() && (scope.len() != 64 || !scope.bytes().all(|c| c.is_ascii_hexdigit()))

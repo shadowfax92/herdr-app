@@ -161,7 +161,28 @@ fn lavish_dialog(cx: &mut gpui::TestAppContext) {
         assert!(copy.root.is_some());
         copy.id
     });
-    assert!(crate::mods::send_command_to(copy, r#"{"rows":[{"id":"TIDE-24","group":"active","lavish_scope":"aaa"}],"machines":[]}"#));
+    // Use the actual mod queue and rendered dialog. A direction from the
+    // native responder must pick the older report without reaching the pane.
+    let rows = json!({"machines":[], "rows":[
+        {"id":"EMPTY"},
+        {"id":"TIDE-24","lavish_scope":"a".repeat(64),"lavish_updated_at":"2026-04-01T00:00:00Z"},
+        {"id":"TIDE-25","lavish_scope":"b".repeat(64),"lavish_updated_at":"2026-04-02T00:00:00Z"}
+    ]});
+    assert!(crate::mods::send_command_to(copy, &rows.to_string()));
+    assert!(crate::mods::send_command_to(copy, r#"{"direction":"next"}"#));
+    // No native host owns this test window. A tagged reply from an old
+    // installation must fail the private synchronous check at dequeue.
+    assert!(crate::mods::send_command_to(copy, r#"{"intent":42,"cancelled":true}"#));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| {
+        let root = this.copies[&this.overlays.last().unwrap().slot].root.as_ref().unwrap();
+        let script = root.read(cx).content().clone().downcast::<herdr_shell::ScriptView>().unwrap();
+        let tree = script.read(cx).snapshot().unwrap().debug_tree();
+        assert!(tree.contains("Reports · 2") && tree.contains("Opening TIDE-24"));
+        assert!(!this.pane_term("pa").unwrap().focus.is_focused(window));
+    });
+    assert!(crate::mods::send_command_to(copy, r#"{"cancelled":true}"#));
     cx.run_until_parked();
     cx.update(|_, cx| crate::keys::install(Vec::new(), cx));
     cx.simulate_keystrokes("j k x escape");

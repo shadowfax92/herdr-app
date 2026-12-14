@@ -1844,6 +1844,8 @@ impl AppWindow {
         }
         let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
         for (slot, inst) in want {
+            #[cfg(target_os = "macos")]
+            let panel = inst.name == "shipyard-status";
             if !self.copies.contains_key(&slot) {
                 let copy = self.load(inst, window, cx);
                 if slot.starts_with("float:")
@@ -1852,6 +1854,10 @@ impl AppWindow {
                     root.update(cx, |r, cx| r.set_fit_content(true, cx));
                 }
                 self.copies.insert(slot, copy);
+            }
+            #[cfg(target_os = "macos")]
+            if panel {
+                self.prime_lavish(window, cx);
             }
         }
         self.publish_shown_copies();
@@ -4496,7 +4502,7 @@ impl AppWindow {
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             #[cfg(target_os = "macos")]
-            Request::Lavish { sender, action, scope } => self.lavish_request(sender, &action, &scope, window, cx),
+            Request::Lavish { sender, action, scope, intent } => self.lavish_request(sender, &action, &scope, intent, window, cx),
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
