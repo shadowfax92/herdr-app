@@ -212,6 +212,16 @@ those files or the generated guide. The app rewrites them on start.
   `palette` list in `mod.json` adds named actions to the command palette.
   `"focusable": true` in `mod.json` lets `pane.go` move onto a copy; it receives
   `"focus"` from `nextCommand()` and focuses its own keyboard handle.
+- In the macOS fork, open **Lavish reports** with `mod.open {name:"shipyard-lavish"}`.
+  It reads the installation selected by `crew mods sync`. Embedded editing needs
+  a compatible watcher and verified response loading in WebKit (macOS 12+).
+  Otherwise choose **Open … in browser** for the selected task. Herdr rechecks
+  the report before handoff and skips the embedded editor.
+  Embedded drafts survive dismissal and reopening. Release and quit can lose unsent comments
+  and files. A browser handoff leaves unsent work in Herdr. With reviews open,
+  Herdr's Quit menu (⌘Q by default) and in-app quit, restart and update commands ask for
+  confirmation. `herdr-app do` refuses those commands. Dock quit and system
+  termination can skip the warning.
 - A mod's `watchFolder(dir)` promise has `cancel()`; cancel it when the folder
   is no longer shown. It resolves with `[]` and releases only that call.
 - Shipped mods belong to Herdr: duplicate with `mod.clone` before editing.

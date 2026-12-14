@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Lavish reports",
+  "overlay": {"kind": "dialog", "width": 0.8, "height": 0.8},
+  "palette": [
+    {"title": "Lavish reports", "command": "mod.open", "args": {"name": "shipyard-lavish"}, "words": "shipyard reviews waiting on me"}
+  ]
+}

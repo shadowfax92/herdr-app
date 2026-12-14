@@ -1136,6 +1136,18 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   again after a popup over it closes. Leave with `run("pane.go", {direction})`.
   Without this opt-in, navigation and clicks stay unchanged.
 
+- In the macOS fork, bind an unused shortcut to `mod.open:shipyard-lavish`
+  for Shipyard's **Lavish reports** popup. It needs the status panel installed
+  by `crew mods sync`. Pick a task in the popup. Embedded editing needs a
+  compatible watcher and WebKit that can load a verified response (macOS 12+).
+  Otherwise Herdr offers **Open … in browser** below the list before an editor
+  opens. Herdr rechecks the report when you choose that action. Keep review
+  links out of settings, command arguments and layouts. Dismissal keeps up to
+  two live embedded reviews and their drafts across report reopenings,
+  while release or quit can discard drafts. With reviews retained, Herdr's
+  Quit menu (⌘Q by default) and in-app quit, restart and update commands ask for confirmation.
+  `herdr-app do` refuses those commands until release. A Dock quit or system
+  shutdown can bypass the warning.
 - `"palette"` in `mod.json` adds entries each time the command palette opens.
   For example, `"palette": [{ "title": "TUI sessions", "command": "mod.open", "args": { "name": "tui-sessions" }, "words": "agents" }]`.
   Use an app command with its required arguments in `args`, or this mod's own

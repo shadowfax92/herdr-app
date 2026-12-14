@@ -549,6 +549,10 @@ fn scan_dir(root: &Path, prefix: &str, previous: &BTreeMap<String, Found>) -> BT
 pub enum Request {
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
+    // In-process only. No command dispatcher, overlay props or saved
+    // layouts ever receive a selected Shipyard review.
+    #[cfg(target_os = "macos")]
+    Lavish { sender: Option<u64>, action: String, scope: String },
     CloseOverlay { id: String },
     /// The OS window's title; `None` restores the default.
     SetWindowTitle(Option<String>),
@@ -1642,6 +1646,20 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let rx = commands.clone();
             Ok(async move { rx.recv().await.map(HostValue::Str).map_err(|_| HostError::new("herdr-app is shutting down")) })
         });
+    // These two bindings are private to the fork's picker and panel.
+    // In particular, a late request from a removed picker keeps its copy ID.
+    #[cfg(target_os = "macos")]
+    match inst.name.as_str() {
+        "shipyard-status" => return module.function("presentLavish", |a| {
+            request(Request::Lavish { sender: None, action: "present".into(), scope: a.string(0)?.to_owned() });
+            Ok(HostValue::Bool(true))
+        }).declarations(format!("{DECLARATIONS}\nexport function presentLavish(scope: string): boolean;")),
+        "shipyard-lavish" => return module.function("lavishRequest", move |a| {
+            request(Request::Lavish { sender: Some(copy), action: a.string(0)?.to_owned(), scope: a.string(1)?.to_owned() });
+            Ok(HostValue::Null)
+        }).declarations(format!("{DECLARATIONS}\nexport function lavishRequest(action: string, scope: string): void;")),
+        _ => {}
+    }
     if settings_frame {
         module
             .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))

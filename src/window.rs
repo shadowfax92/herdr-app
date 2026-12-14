@@ -8,6 +8,19 @@ use crate::hc::Core;
 mod corners;
 mod floats;
 mod fork; // Fork hook: overlay focus, direct paste, and copy-mode window dispatch.
+#[cfg(target_os = "macos")]
+pub(crate) mod lavish;
+#[cfg(not(target_os = "macos"))]
+pub(crate) mod lavish {
+    // Only the macOS fork mounts a WebKit document above GPUI.
+    pub(crate) fn has_reviews() -> bool { false }
+    pub(super) fn confirm_exit(_: &str, _: &mut super::Window, _: &mut super::Context<super::AppWindow>) {}
+    impl super::AppWindow {
+        pub(super) fn lavish_escape(&self) -> bool { false }
+        pub(super) fn sync_lavish(&self, _: &mut super::Window, _: &mut super::App) {}
+        pub(super) fn lavish_surface(&self, _: &super::Overlay) -> Option<super::AnyElement> { None }
+    }
+}
 mod movable;
 mod pane_drag;
 mod pane_size;
@@ -3223,6 +3236,12 @@ impl AppWindow {
     }
 
     fn run_key(&mut self, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
+        // The reserved Overlay Escape action precedes a mod's key handler.
+        // Give the picker one chance to clear a search or cancel a pending
+        // switch. Its explicit close still uses Request::CloseOverlay.
+        if name == "overlay.close" && Self::arg(&args, "id").is_none() && self.lavish_escape() {
+            return;
+        }
         // Close the dialog holding the keyboard, not the terminal behind it.
         let implicit_close = match crate::keys::current(name).as_str() {
             "tab.close" => Self::arg(&args, "id").is_none(),
@@ -4043,27 +4062,19 @@ impl AppWindow {
                 });
                 self.write_person(|p| p.zoom = zoom, window, cx);
             }
-            "app.quit" => cx.quit(),
-            "app.update" | "app.restart" => {
-                let updating = name == "app.update";
-                if updating {
-                    if crate::update::disabled_by_env() {
-                        return self.fail("updates are disabled by HERDR_APP_NO_UPDATE");
+            "app.quit" | "app.update" | "app.restart" => {
+                if lavish::has_reviews() {
+                    // A control request needs a synchronous result. It cannot
+                    // claim success while a person can still cancel the sheet.
+                    if !person {
+                        return self.fail("Lavish reports are open. Release them or confirm in Herdr.");
                     }
-                    match crate::update::apply(crate::update::Apply::Explicit) {
-                        Ok(true) => {}
-                        Ok(false) => return self.fail("no update is ready yet"),
-                        Err(error) => {
-                            let reason = format!("Couldn't replace Herdr's files: {error}.");
-                            return self.fail(if cfg!(windows) { format!("Close Herdr's terminals (or restart Windows) and try again. {reason}") } else { reason });
-                        }
-                    }
-                    self.drain_documents(window, cx);
+                    lavish::confirm_exit(name, window, cx);
+                    return;
                 }
-                if !crate::update::relaunch() && !updating {
-                    return self.fail("cannot restart Herdr; close and reopen it to switch");
+                if let Err(error) = self.finish_exit(name, window, cx) {
+                    return self.fail(error);
                 }
-                cx.quit();
             }
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),
             // Hiding apps is macOS's (bound natively there).
@@ -4074,6 +4085,33 @@ impl AppWindow {
             }
         }
         self.sync(window, cx);
+    }
+
+    // For retained reviews this continuation is reached only after the sheet
+    // confirms. Even applying an update must wait for that decision.
+    fn finish_exit(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if name != "app.quit" {
+            let updating = name == "app.update";
+            if updating {
+                if crate::update::disabled_by_env() {
+                    return Err("updates are disabled by HERDR_APP_NO_UPDATE".into());
+                }
+                match crate::update::apply(crate::update::Apply::Explicit) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("no update is ready yet".into()),
+                    Err(error) => {
+                        let reason = format!("Couldn't replace Herdr's files: {error}.");
+                        return Err(if cfg!(windows) { format!("Close Herdr's terminals (or restart Windows) and try again. {reason}") } else { reason });
+                    }
+                }
+                self.drain_documents(window, cx);
+            }
+            if !crate::update::relaunch() && !updating {
+                return Err("cannot restart Herdr; close and reopen it to switch".into());
+            }
+        }
+        cx.quit();
+        Ok(())
     }
 
     fn find_node_mut(&mut self, id: &str) -> Option<&mut Node> {
@@ -4407,6 +4445,8 @@ impl AppWindow {
     fn remove_overlay(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(i) = self.overlays.iter().position(|o| o.id == id) {
             let o = self.overlays.remove(i);
+            // Detach native content before focus returns to the terminal.
+            self.sync_lavish(window, cx);
             if self.win_drag.as_ref().is_some_and(|d| d.id == o.id) {
                 self.win_drag = None;
             }
@@ -4455,6 +4495,8 @@ impl AppWindow {
 
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
+            #[cfg(target_os = "macos")]
+            Request::Lavish { sender, action, scope } => self.lavish_request(sender, &action, &scope, window, cx),
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
@@ -5458,7 +5500,8 @@ impl AppWindow {
                     cx.stop_propagation();
                 })))
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
-                .child(content);
+                .child(content)
+                .children(self.lavish_surface(o));
             match o.kind {
                 OverlayKind::Window => windows.push(self.render_window(o, body, viewport, cx)),
                 OverlayKind::Dialog => overlays.push(
@@ -6216,6 +6259,7 @@ impl Render for AppWindow {
         let scope = corners::Scope::root(self.chrome.window_blur, background);
         let tree = self.render_node(self.shown_chrome(), &focused, None, scope, &mut rendered_dividers, cx);
         let tree = self.window_frame(tree, window, cx);
+        self.sync_lavish(window, cx);
         let overlays = self.render_overlays(window.viewport_size(), &mut rendered_dividers, cx);
         // GPUI drops a removed handle without sending its hover-leave callback.
         self.divider_hover.retain(|key| rendered_dividers.contains(key));
