@@ -58,7 +58,7 @@ function popup(initial: any[] = [remote, local]) {
   const handlers: Record<string, () => void> = {};
   const cx = { notify() {}, focus_handle() { return { focus() {} }; }, stop_propagation() {} };
   const input = {
-    text: "", focused: 0, marked: false, focus() { this.focused++; }, set_selected_range() {},
+    text: "", focused: 0, marked: false, serial: 0, focus() { this.focused++; }, set_selected_range() {},
     value() { return this.text; },
     set_value(value: string) { this.text = value; handlers.change(); },
     on(name: string, f: any) { handlers[name] = () => f({}, cx); }
@@ -68,7 +68,9 @@ function popup(initial: any[] = [remote, local]) {
     host: {
       props: () => ({overlay: "lavish"}), checking: () => true, closeOverlay: (id: string) => actions.push(["close", id]),
       lavishRequest(name: string, scope: string) { actions.push([name, scope]); },
-      lavishCurrent(intent: number) { return intent === actions.length; },
+      lavishCurrent(intent: number, serial: number) {
+        return intent === actions.length && (!serial || serial === input.serial);
+      },
       lavishComposing() { return input.marked; },
     },
     InputState: { new: () => input }, VirtualListScrollHandle: { new: () => ({ scroll_to_item() {}, offset: () => ({y: 0}), viewport_size: () => ({height: 320}) }) },
@@ -161,6 +163,23 @@ test("rapid direction changes wrap from the pending or offered scope and skip of
   view.receive({direction:"previous"});
   expect(actions.at(-1)).toEqual(["open", third.lavish_scope]);
   expect(actions.some(([name]) => name === "browser")).toBe(false);
+});
+
+test("local traversal supersedes a queued shortcut even without a pending selection", () => {
+  for (const key of ["tab", "up", "down"]) {
+    const { view, input, actions, cx } = popup();
+    const shortcut = { direction: "next", intent: 0, input: ++input.serial };
+    // AppKit observes the next key before GPUI runs the local handler.
+    input.serial++;
+    view.key({ key, modifiers: {} }, cx);
+    view.receive(shortcut);
+    expect(actions).toHaveLength(0);
+    if (key === "tab") expect(view.headerAction).toBe("focus");
+    else expect(view.highlight).toBe(local.lavish_scope);
+
+    view.receive({ ...shortcut, input: ++input.serial });
+    expect(actions).toEqual([["open", key === "tab" ? local.lavish_scope : remote.lavish_scope]]);
+  }
 });
 
 test("Tab cancels the direct intent, modified keys leave it alone, dismissal never releases", () => {

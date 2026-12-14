@@ -129,7 +129,12 @@ static void capture(uint64_t copy, const char *json) {
         options:0 error:nil]];
 }
 
-// Hold the actual isolated-world replies at the last asynchronous boundary.
+// Use the same check as the picker when nextCommand drains an emitted reply.
+static BOOL currentReply(NSDictionary *reply) {
+    return sy_current(1, [reply[@"intent"] unsignedLongLongValue], [reply[@"input"] unsignedLongLongValue]);
+}
+
+// Hold the actual isolated-world replies before the native host emits them.
 // A late key can have the same sender, action and document as the latest one.
 static void checkDelayedKeys(NSWindow *window, SYReview *review, NSUInteger chord) {
     WKWebView *web = review.web;
@@ -168,9 +173,9 @@ static void checkDelayedKeys(NSWindow *window, SYReview *review, NSUInteger chor
     [host webKey:held.lastObject];
     assert(messages.count == 1 && [messages.lastObject[@"direction"] isEqual:@"next"]);
     NSDictionary *reply = messages.lastObject;
-    assert(sy_current(1, host.intent, [reply[@"input"] unsignedLongLongValue]));
+    assert(currentReply(reply));
     assert(![host handleEvent:press(window, @"t", 17, 0, NO)]);
-    assert(!sy_current(1, host.intent, [reply[@"input"] unsignedLongLongValue]));
+    assert(!currentReply(reply));
     [held removeAllObjects];
     [messages removeAllObjects];
     NSEvent *next = press(window, @"\uf701", 125, chord, NO);
@@ -204,6 +209,18 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
     assert([host handleEvent:previous] && [messages.lastObject[@"direction"] isEqual:@"previous"]);
     assert([host handleEvent:press(window, @"\uf701", 125, chord, YES)] && messages.count == 2);
     assert(![host handleEvent:press(window, @"\uf701", 125, chord | NSEventModifierFlagShift, NO)]);
+    // The picker has no pending selection to cancel. Tab and plain arrows
+    // move locally without reserving a new intent before the shortcut drains.
+    for (NSEvent *local in @[press(window, @"\t", 48, 0, NO),
+                             press(window, @"\t", 48, NSEventModifierFlagShift, NO),
+                             press(window, @"\uf700", 126, 0, NO),
+                             press(window, @"\uf701", 125, 0, NO)]) {
+        assert([host handleEvent:press(window, @"\uf701", 125, chord, NO)]);
+        NSDictionary *direction = messages.lastObject;
+        assert([direction[@"direction"] isEqual:@"next"] && currentReply(direction));
+        assert(![host handleEvent:local]);
+        assert(host.intent == [direction[@"intent"] unsignedLongLongValue] && !currentReply(direction));
+    }
     host.covered = YES;
     assert(![host handleEvent:next]);
     host.covered = NO;
@@ -215,7 +232,20 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
     assert(![host handleEvent:next] && !host.waiting && [host.anchor isEqual:@"pending"]);
     [web keyDown:next];
     waitFor(^BOOL{ return [messages.lastObject[@"anchor"] isEqual:@"pending"]; });
-    assert([messages.lastObject[@"direction"] isEqual:@"next"]);
+    // Both WebKit replies reach the native queue before either reaches
+    // the picker. Only the second may traverse, still from the cancelled B.
+    NSDictionary *first = messages.lastObject;
+    assert([first[@"direction"] isEqual:@"next"] && currentReply(first));
+    next = press(window, @"\uf701", 125, chord, NO);
+    assert(![host handleEvent:next]);
+    [web keyDown:next];
+    waitFor(^BOOL{ return messages.lastObject != first; });
+    NSDictionary *second = messages.lastObject;
+    assert(!currentReply(first) && currentReply(second));
+    assert([second[@"direction"] isEqual:@"next"] && [second[@"anchor"] isEqual:@"pending"]);
+    sy_reserve(1, "third");
+    assert(!host.anchor && !currentReply(second));
+    sy_request(1, "cancel", "");
     [messages removeAllObjects];
     // The page owns selection, editors, commands, composition and modals.
     // Drain the WebKit queue with a script after each refusal.

@@ -675,7 +675,9 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
     if (chord && !inWeb) {
         self.intent++;
         [self invalidateSelection];
-        [self emit:@{@"direction":e.keyCode == 125 ? @"next" : @"previous"}];
+        // Tab and plain arrows can move the picker without starting a new
+        // selection. Check this input again when the shortcut is dequeued.
+        [self emit:@{@"direction":e.keyCode == 125 ? @"next" : @"previous", @"input":@(self.input)}];
         return YES;
     }
     if (inWeb && !e.isARepeat) {
@@ -736,9 +738,11 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
         [self invalidateSelection];
         [self emit:@{@"dismiss":@YES, @"input":@(self.input)}];
     } else {
+        // Another direction can supersede this reply before the picker
+        // consumes it. Keep the cancelled target as the cursor until the
+        // picker reserves its next selection or unrelated input clears it.
         [self emit:@{@"direction":key, @"web":@YES, @"anchor":self.anchor ?: @"", @"input":@(self.input)}];
     }
-    self.anchor = nil;
 }
 
 - (void)emit:(NSDictionary *)message {
