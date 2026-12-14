@@ -644,28 +644,33 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
     // keystroke, even if newer input arrived while the page decided.
     // Keep only weak identities, never an editor's keystrokes.
     if ([self.webEvents containsObject:e]) return NO;
-    NSString *priorAnchor = self.keyPresentation == self.presentation ? self.anchor : nil;
-    self.input++;
-    self.anchor = self.webAction = nil;
-    self.composing = NO;
-    if (self.covered || !e.window.isKeyWindow || e.window != self.parent.window ||
-        e.window.attachedSheet) return NO;
-    id responder = e.window.firstResponder;
-    WKWebView *web = self.activeReview.web;
+    BOOL active = !self.covered && e.window.isKeyWindow && e.window == self.parent.window && !e.window.attachedSheet;
+    id responder = active ? e.window.firstResponder : nil;
+    WKWebView *web = active ? self.activeReview.web : nil;
     BOOL key = e.type == NSEventTypeKeyDown;
-    NSView *target = key ? responder : [e.window.contentView hitTest:e.locationInWindow];
+    NSView *target = responder;
+    if (active && !key) target = [e.window.contentView hitTest:e.locationInWindow];
     BOOL inWeb = web && [target isKindOfClass:NSView.class] && [target isDescendantOf:web];
     if (key && inWeb) [self.webEvents addObject:e];
-    if (key && !inWeb && responder != self.parent) return NO;
+    BOOL pickerKey = active && key && responder == self.parent;
     NSUInteger flags = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
         NSEventModifierFlagControl | NSEventModifierFlagShift);
     BOOL chord = key && flags == (NSEventModifierFlagControl | NSEventModifierFlagCommand) &&
         (e.keyCode == 125 || e.keyCode == 126);
-    BOOL marked = [responder respondsToSelector:@selector(hasMarkedText)] && [responder hasMarkedText];
+    BOOL marked = (pickerKey || inWeb) && [responder respondsToSelector:@selector(hasMarkedText)] &&
+        [responder hasMarkedText];
+    // A held picker shortcut is one gesture. Swallow its repeats before
+    // advancing input so the original direction can still reach the picker.
+    BOOL repeatedDirection = chord && e.isARepeat && !marked;
+    if (pickerKey && repeatedDirection) return YES;
+
+    NSString *priorAnchor = self.keyPresentation == self.presentation ? self.anchor : nil;
+    self.input++;
+    self.anchor = self.webAction = nil;
     // GPUI can bubble a key the IME declined, even after Input has
     // unmarked text. Remember how this event began for submit and Escape.
-    self.composing = key && !inWeb && marked;
-    if (chord && e.isARepeat && !marked) return !inWeb;
+    self.composing = pickerKey && marked;
+    if (!active || (key && !pickerKey && !inWeb) || repeatedDirection) return NO;
 
     // Cancel B before WebKit decides what to do with input in A. Never
     // authorize that same Escape to dismiss A, even if its reply is delayed.

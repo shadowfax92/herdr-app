@@ -206,8 +206,25 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
     assert([host handleEvent:next] && [messages.lastObject[@"direction"] isEqual:@"next"]);
     assert(!sy_current(1, queued, 0));
     assert(!sy_composing(1));
+    // Hold the direction after native emission. An ignored repeat must
+    // leave the one reply that replaces the pending selection usable.
+    NSDictionary *pendingNext = messages.lastObject;
+    for (int i = 0; i < 5; i++)
+        assert([host handleEvent:press(window, @"\uf701", 125, chord, YES)]);
+    assert(messages.count == 1 && currentReply(pendingNext));
+    sy_reserve(1, "third");
+    assert(!currentReply(pendingNext));
+    sy_request(1, "cancel", "");
+
+    // The same rule holds with an idle picker and the opposite direction.
     assert([host handleEvent:previous] && [messages.lastObject[@"direction"] isEqual:@"previous"]);
-    assert([host handleEvent:press(window, @"\uf701", 125, chord, YES)] && messages.count == 2);
+    NSDictionary *idlePrevious = messages.lastObject;
+    assert([host handleEvent:press(window, @"\uf700", 126, chord, YES)]);
+    assert(messages.count == 2 && currentReply(idlePrevious));
+    parent.marked = YES;
+    assert(![host handleEvent:press(window, @"\uf700", 126, chord, YES)]);
+    assert(sy_composing(1) && !currentReply(idlePrevious));
+    parent.marked = NO;
     assert(![host handleEvent:press(window, @"\uf701", 125, chord | NSEventModifierFlagShift, NO)]);
     // The picker has no pending selection to cancel. Tab and plain arrows
     // move locally without reserving a new intent before the shortcut drains.
