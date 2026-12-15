@@ -576,19 +576,10 @@ fn describe_with_values(
     }
     let calls = Rc::new(RefCell::new(Calls::default()));
     static NEXT_STORE: AtomicU64 = AtomicU64::new(0);
-    // The picker subscribes during init. Keep its private handshake scoped
-    // to this mod, with no catalog worker or native window in the fixture.
-    let mut host = module(values, calls.clone());
-    if entry == "mods/shipyard-lavish" {
-        host = host.function("lavishRequest", |a| {
-            assert_eq!((a.string(0)?, a.string(1)?), ("initial", ""));
-            Ok(HostValue::Null)
-        }).declarations(format!("{DECLARATIONS}\nexport function lavishRequest(action: string, scope: string): void;"));
-    }
     let policy = Policy::new()
         .with_storage_path(staged.0.join(format!("store-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
         .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
-        .with_host_module(host)?;
+        .with_host_module(module(values, calls.clone()))?;
     let runtime = ShellRuntime::new_isolated()?;
     let root = setup.map(|s| staged.wrapper(entry, s)).unwrap_or_else(|| staged.0.join(entry));
     let window = cx.add_window(|_, _| Empty);
