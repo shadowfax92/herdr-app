@@ -23,11 +23,17 @@ if (process.platform === "darwin") test("native Lavish handoff and watcher compa
         const path = new URL(req.url).pathname;
         const { mode, opening } = JSON.parse(await readFile(join(dir, "mode"), "utf8"));
         const protocol = mode === "drift" ? 8 : 7;
-        if (path === "/health") return Response.json({ app: "shipyard-lavish", home: dir, protocol });
+        if (path === "/health") return Response.json({
+          app: "shipyard-lavish", home: mode === "wrong-home" ? "/" : dir, protocol,
+        });
         const state = { task: "WAVE-2", owner: mode === "wrong" ? "other" : "review",
-          opening, protocol, key, base_path: base };
+          opening, protocol, key, base_path: base, state: "open", page_name: "page.html",
+          port: Number(new URL(req.url).port) };
+        if (path === "/api/" + key + "/state") return Response.json(
+          mode === "public-changed" ? {...state,opening:opening+1} : state);
         if (path === base + "/api/" + key + "/state") return Response.json(state);
         if (path !== base + "/session/" + key) return new Response(null, { status: 404 });
+        if (mode === "redirect") return Response.redirect(new URL("/health", req.url));
         // A watcher upgrade between the verified response and another GET
         // must not replace the retained document with an unchecked opening.
         if (mode === "bad-bootstrap" || (mode === "pinned" && ++reopenReads > 1)) state.opening++;
@@ -48,92 +54,245 @@ if (process.platform === "darwin") test("native Lavish handoff and watcher compa
   }
 }, 30000);
 
-// Run the shipped picker handlers against synthetic bearings. A refresh may
-// reorder rows but may never change what pressing Return will open.
+// Run the actual view with inert GPUI objects. Native events can be queued
+// separately from mod gestures, as they are in the production window.
+import { instant, readReports } from "../defaults/mods/shipyard-lavish/feed.js";
 const source = await readFile(new URL("../defaults/mods/shipyard-lavish/main.js", import.meta.url), "utf8");
-const local = { id: "TIDE-24", group: "needs_you", waiting_since: "2026-04-01", lavish_scope: "a".repeat(64) };
-const remote = { id: "GULL-12", machine: "mini", group: "active", lavish_scope: "b".repeat(64) };
-function popup() {
-  const actions: any[] = [];
-  const handlers: Record<string, () => void> = {};
+const token = (n: number) => n.toString(16).padStart(64,"0");
+const row = (n: number, date: string | null = null) => ({
+  id: "TIDE-" + n, project: "weather", agent: "Astra", secondmate: "Nora", title: "Rain today",
+  machine: "", owner: "TIDE-" + n + "/design", page: "archive.html", opening: 1, state: "open",
+  lavish_scope: token(n), ticket: token(n + 1000), lavish_updated_at: date,
+});
+const a = row(1), b = row(2), c = row(3);
+function popup(rows = [a,b,c]) {
+  const actions: any[] = [], handlers: Record<string, () => void> = {};
+  let intent = 1, inputNumber = 1, marked = false;
   const cx = { notify() {}, focus_handle() { return { focus() {} }; }, stop_propagation() {} };
   const input = {
-    text: "",
+    text: "", focus() {}, set_selected_range() {},
     value() { return this.text; },
     set_value(value: string) { this.text = value; handlers.change(); },
     on(name: string, f: any) { handlers[name] = () => f({}, cx); }
   };
   const api = {
-    View: class {},
+    View: class {}, instant, readReports,
     host: {
-      props: () => ({}), checking: () => true,
-      lavishRequest(name: string, scope: string) { actions.push([name, scope]); },
+      props: () => ({}), checking: () => true, closeOverlay: () => actions.push(["dismiss"]),
+      lavishCurrent: (id: number, key: number) => intent === id && (!key || key === inputNumber),
+      lavishComposing: () => marked,
+      lavishRequest(...args: string[]) { intent++; actions.push(args); },
     },
-    InputState: { new: () => input }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
+    InputState: { new: () => input },
+    VirtualListScrollHandle: { new: () => ({ scroll_to_item() {}, offset: () => ({y:0}), viewport_size: () => ({height:200}) }) },
   };
   const Dialog = new Function(...Object.keys(api), source.replace(/^import .*;\n/gm, "")
     .replace("export default class", "return class"))(...Object.values(api));
   const view = new Dialog();
   view.init({}, cx);
-  view.receive({ rows: [remote, local], machines: [] });
-  return { view, input, actions, submit: handlers.submit, cx };
+  view.replace(rows);
+  return { view, input, actions, submit: handlers.submit, cx, intent: () => intent,
+    mark(value: boolean) { marked = value; }, advance() { inputNumber++; } };
 }
 
-test("search never opens an unrelated retained draft", () => {
-  const { view, input, actions, submit } = popup();
-  expect(view.highlight).toBe(local.lavish_scope);
-  view.receive({ retained: [local], visible: local.lavish_scope, searching: true });
-  input.set_value("mini");
-  submit();
-  expect(actions.at(-1)).toEqual(["open", remote.lavish_scope]);
+test("one chronological list includes siblings, offsets, exact ties, epoch and unknown dates", () => {
+  const {view} = popup([row(6),row(5,"1969-12-31T23:59:59Z"),row(3,"1970-01-01T00:00:00Z"),
+    row(2,"1970-01-01T05:30:00+05:30"),row(4,"1970-01-01T00:00:00.000001Z"),row(1)]);
+  expect(view.reports.eligible).toEqual([4,2,3,5,1,6].map(token));
+  expect(instant("2026-12-01T10:00:00-07:00")).toBe(instant("2026-12-01T17:00:00Z"));
+  expect(instant("2026-02-31T00:00:00Z")).toBe(-Infinity);
+});
+
+test("search covers all labels, and nonmatching retained drafts require their own Return", () => {
+  const {view, input, submit, actions} = popup([{...a,machine:"mini"}]);
+  for (const label of ["Tide-1","RAIN","weather"," mini ","Astra","Nora","design","archive.html"]) {
+    input.set_value(label);
+    expect(view.highlight).toBe(a.lavish_scope);
+  }
+  view.receive({retained:[{...a,handle:"8"}],visible:a.lavish_scope});
   input.set_value("absent");
   submit();
   expect(actions.at(-1)[0]).toBe("cancel");
+  view.actions().get("return-8")();
+  expect(actions.at(-1)).toEqual(["return",a.lavish_scope,a.ticket,"8"]);
 });
 
-test("refresh preserves the selection or requires a fresh choice", () => {
-  const { view, actions, submit } = popup();
-  view.receive({ rows: [local, remote], machines: [] });
-  expect(view.highlight).toBe(local.lavish_scope);
-  view.receive({ rows: [{ ...local, lavish_scope: "c".repeat(64) }, remote], machines: [] });
+test("refresh keeps an exact highlight and disarms changed clicks, offers and Return", () => {
+  const {view, submit, actions} = popup();
   submit();
-  expect(actions).toHaveLength(0);
+  view.replace([row(2,"2026-01-01T00:00:00Z"),a]);
+  expect(view.highlight).toBe(a.lavish_scope);
+  expect(view.pending).toBe(a.lavish_scope);
+  view.receive({fallback:a.lavish_scope});
+  view.replace([{...a,ticket:b.ticket},b]);
+  view.pick(a.lavish_scope,a.ticket);
+  submit();
+  expect(view.highlight).toBeNull();
+  expect(view.external).toBeNull();
+  expect(actions.at(-1)[0]).toBe("cancel");
+  view.select(b.lavish_scope);
+  view.replace([a]);
+  submit();
+  expect(actions.filter(r => r[0] === "open")).toHaveLength(1);
 });
 
-test("a lost machine leaves its last known rows identifiable", () => {
-  const { view } = popup();
-  view.receive({ rows: [local], machines: [{name: "mini", error: "unavailable"}] });
-  expect(view.list().find((r: any) => r.id === remote.id)?.offline).toBe(true);
-  view.receive({ rows: [local], machines: [{name: "mini"}] });
-  expect(view.list().some((r: any) => r.id === remote.id)).toBe(false);
-});
-
-test("Tab to a header action cancels a delayed panel reveal", () => {
-  const { view, actions, cx } = popup();
-  view.receive({ opening: remote.lavish_scope });
-  view.key({ key: "tab", modifiers: {} }, cx);
-  expect(actions.at(-1)).toEqual(["cancel", ""]);
-  expect(view.headerAction).toBe("close");
+test("A to B to A rejects stale replies, duplicate keys and pre-edit offers", () => {
+  const {view, actions, input, submit, intent, advance} = popup();
+  submit();
+  const old = intent();
+  view.navigate(1); view.navigate(-1);
+  view.receive({intent:old, error:"late", scope:a.lavish_scope});
+  expect(view.pending).toBe(a.lavish_scope);
+  const next = {event:1,intent:intent(),key:"ArrowDown",input:1};
+  advance();
+  view.receive(next);
+  expect(view.pending).toBe(a.lavish_scope);
+  const key = {...next,event:2,input:2};
+  view.receive(key); view.receive(key);
+  expect(view.pending).toBe(b.lavish_scope);
+  expect(actions).toHaveLength(4);
+  input.set_value(" rain ");
+  submit();
+  input.set_value("Rain");
   expect(view.pending).toBeNull();
+  expect(actions.at(-1)[0]).toBe("cancel");
 });
 
-test("incompatible WebKit or watcher offers the browser only for the selected report", () => {
-  const { view, actions, cx, submit } = popup();
-  submit();
-  view.receive({ fallback: local.lavish_scope });
+test("direction wraps eligible matches, takes the pending cursor and skips stale rows", () => {
+  const {view} = popup();
+  view.replace([a,b,c,{...row(4),ticket:null}]);
+  view.receive({key:"ArrowUp"});
+  expect(view.pending).toBe(c.lavish_scope);
+  view.receive({key:"ArrowDown"});
+  expect(view.pending).toBe(a.lavish_scope);
+  view.receive({key:"ArrowDown", anchor:b.lavish_scope, web:true});
+  expect(view.pending).toBe(c.lavish_scope);
+});
+
+test("panel can precede discovery, Tab cancels it and composition suppresses submit", () => {
+  const {view, actions, cx, mark, submit} = popup([]);
+  view.receive({opening:c.lavish_scope});
+  expect(actions.at(-1)).toEqual(["panel",c.lavish_scope,"",""]);
+  view.key({key:"tab",modifiers:{}},cx);
   expect(view.pending).toBeNull();
-  expect(actions).toEqual([["open", local.lavish_scope]]);
-  view.key({ key: "tab", modifiers: {} }, cx);
-  view.key({ key: "enter", modifiers: {} }, cx);
-  expect(actions.at(-1)).toEqual(["browser", local.lavish_scope]);
+  expect(actions.at(-1)[0]).toBe("cancel");
+  view.replace([a,b,c]);
+  view.select(a.lavish_scope);
+  mark(true); submit();
+  expect(actions.at(-1)[0]).toBe("cancel");
+  mark(false); submit();
+  expect(actions.at(-1)[0]).toBe("open");
 });
 
-test("a refreshed selection cannot reuse a browser offer for the old report", () => {
-  const { view, actions, cx, submit } = popup();
-  submit();
-  view.receive({ fallback: local.lavish_scope });
-  view.receive({ rows: [remote], machines: [] });
-  view.key({ key: "tab", modifiers: {} }, cx);
-  expect(view.headerAction).toBe("close");
-  expect(actions.some(([name]) => name === "browser")).toBe(false);
+test("LRU nominees exclude the visible handle and keep never implies browser or release", () => {
+  const {view, actions} = popup();
+  const retained = [{...a,handle:"6",used:5},{...b,handle:"7",used:3}];
+  view.receive({retained,visible:""});
+  view.pick(c.lavish_scope);
+  expect(actions.at(-1)[3]).toBe("7");
+  view.receive({full:c.lavish_scope,blocked:2});
+  expect(actions.at(-1)[3]).toBe("6");
+  view.receive({full:c.lavish_scope,blocked:1});
+  expect(view.pending).toBeNull();
+  expect(actions.map(x=>x[0])).toEqual(["open","open"]);
+  view.receive({retained,visible:b.lavish_scope});
+  view.pick(c.lavish_scope);
+  expect(actions.at(-1)[3]).toBe("6");
+});
+
+const cursor = "0000000100000000000001".padEnd(64,"1");
+function page(rows=[a],offset=0, total=1) {
+  return {schema:"shipyard.reports.v1", generation:1, installation:token(9), complete:true,
+    sources:[{machine:"",binding:token(8),status:"fresh",observed_at:"2026-01-01T00:00:00Z",age_ms:1,issues:{}}],
+    rows,offset,total,next:offset+rows.length<total?cursor:null,refresh_after_ms:4999};
+}
+function feed(...pages: any[]) {
+  const calls: any[] = [];
+  const local = JSON.stringify({mod:"shipyard-status",root:"/source",home:"/scratch",crew:"/source/.venv/bin/crew"});
+  const host = {
+    appHome: () => "/app", readTextFile: async () => local,
+    async exec(...args: any[]) {
+      calls.push(args);
+      return {code:0,stdout:JSON.stringify(pages.shift())};
+    }
+  };
+  return {host,calls,local};
+}
+
+test("laptop-only feed consumes all pages, retries one torn read, strips extra private fields", async () => {
+  const first = page([a],0,2), last = page([b],1,2);
+  const {host,calls} = feed(first,{...last,generation:2},first,{...last,rows:[{...b,editor:"private"}]});
+  const data = await readReports(host,()=>true,true);
+  expect(data.rows).toEqual([a,b].map(r => ({...r,time:-Infinity})));
+  expect(calls).toHaveLength(4);
+  expect(calls[0]).toEqual(["/source/.venv/bin/shipyard-reports",
+    ["--root","/source","--home","/scratch","list","--fresh"],{cwd:"/source",timeout:20000}]);
+  expect(calls[1][1].slice(-2)).toEqual(["--after",cursor]);
+});
+
+test("reject broken pages, stale authority, repeated scopes and mid-read install changes", async () => {
+  for (const data of [page([a,a],0,2),{...page(),next:cursor},{...page(),complete:false},
+    {...page(),generation:true},page([{...a,page:"../a.html"}]),page([{...a,opening:0}]),
+    {...page(),sources:[...page().sources,...page().sources]},page([{...a,title:"http://private"}]),
+    {...page(),complete:false,sources:[{...page().sources[0],status:"stale"}]}]) {
+    await expect(readReports(feed(data).host,()=>true,false)).rejects.toThrow();
+  }
+  const {host,local,calls} = feed(page());
+  host.readTextFile = async () => calls.length ? local+" " : local;
+  await expect(readReports(host,()=>true,false)).rejects.toThrow();
+  await expect(readReports(host,()=>false,false)).rejects.toThrow();
+  expect(calls).toHaveLength(1);
+});
+
+
+test("direct panel before the list arrives pins an exact browser offer", () => {
+  const {view, actions} = popup([]);
+  view.receive({opening:a.lavish_scope});
+  expect(actions.at(-1)).toEqual(["panel",a.lavish_scope,"",""]);
+  view.receive({full:a.lavish_scope,blocked:1,ticket:a.ticket,offer:a});
+  expect(actions).toHaveLength(1);
+  view.actions().get("external")();
+  expect(actions.at(-1)).toEqual(["browser",a.lavish_scope,a.ticket,""]);
+});
+
+test("mixed pages preserve healthy rows and sort hour offsets as absolute instants", async () => {
+  const noon = "2026-12-15T12:00:00+05", utc = "2026-12-15T07:00:00Z";
+  expect(instant(noon)).toBe(instant(utc));
+  for (const local of ["02:00:00-05","12:30:00+0530","12:30:15+05:30:15","12:30:15.5+053015.5","07:00:00+00:00:00.5"])
+    expect(instant("2026-12-15T"+local)).toBe(instant(utc));
+  for (const invalid of ["12:00:00+24", "12:00:00+0500:30", "12:0000+05"])
+    expect(instant("2026-12-15T"+invalid)).toBe(-Infinity);
+  const pages = feed(page([row(1,utc)],0,3),page([row(2,noon),row(3,"2026-12-15T07:01:00Z")],1,3));
+  const data = await readReports(pages.host,()=>true,false);
+  expect(popup(data.rows).view.reports.eligible).toEqual([3,1,2].map(token));
+});
+
+test("the current reply folds each queued direction once, just like sequential navigation", () => {
+  for (const web of [true,false]) {
+    const {view,actions,intent} = popup();
+    view.visible=a.lavish_scope;
+    const one={event:1,key:"ArrowDown",web,directions:["ArrowDown"],intent:0};
+    const two={...one,event:2,intent:intent(),directions:["ArrowDown","ArrowDown"]};
+    view.receive(one); view.receive(two); view.receive(two);
+    expect(view.pending).toBe(c.lavish_scope);
+    expect(actions).toEqual([["open",c.lavish_scope,c.ticket,""]]);
+    const sequential=popup().view;
+    sequential.visible=a.lavish_scope;
+    sequential.receive({key:"ArrowDown",web});
+    sequential.receive({key:"ArrowDown",web});
+    expect(sequential.pending).toBe(c.lavish_scope);
+  }
+});
+
+test("Return after an outage pairs the retained handle with only a current ticket", () => {
+  const {view,actions} = popup();
+  view.receive({retained:[{...a,handle:"8"}],visible:b.lavish_scope});
+  view.replace([{...a,ticket:null},b]);
+  view.actions().get("return-8")();
+  expect(actions.filter(a=>a[0]==="isolate")).toEqual([["isolate",a.lavish_scope,a.ticket,"8"]]);
+  expect(actions.some(a=>a[0]==="return")).toBe(false);
+  view.receive({retained:[{...a,handle:"8",offline:true}],visible:b.lavish_scope});
+  view.replace([{...a,ticket:c.ticket},b]);
+  view.actions().get("return-8")();
+  expect(actions.at(-1)).toEqual(["return",a.lavish_scope,c.ticket,"8"]);
 });

@@ -32,6 +32,7 @@ struct Surface {
 }
 
 unsafe extern "C" {
+    fn sy_registration(copy: u64) -> i64;
     fn sy_surface(copy: u64, focus: *mut bool) -> *mut c_void;
     fn sy_on_unverified(detach: extern "C" fn(*mut c_void));
     fn sy_cancel_reload_focus();
@@ -45,6 +46,76 @@ unsafe extern "C" {
         covered: bool,
     );
     fn sy_request(copy: u64, action: *const c_char, scope: *const c_char);
+    fn sy_reserve(copy: u64, panel: bool, selection: *const c_char) -> u64;
+    fn sy_current(copy: u64, intent: u64, input: u64) -> bool;
+    fn sy_escape(copy: u64) -> bool;
+    fn sy_composing(copy: u64) -> bool;
+}
+
+/// Private wire format. Neither the panel nor the picker can pass a URL,
+/// an editor grant or executable arguments to the WebKit process.
+pub(crate) fn selection(action: &str, scope: &str, ticket: &str, handle: &str) -> Option<String> {
+    let hex = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    };
+    let slot = !handle.is_empty()
+        && !handle.starts_with('0')
+        && handle.parse::<u64>().is_ok()
+        && handle.bytes().all(|c| c.is_ascii_digit());
+    let valid = match action {
+        "search" | "cancel" | "refresh" => {
+            scope.is_empty() && ticket.is_empty() && handle.is_empty()
+        }
+        "panel" => hex(scope) && ticket.is_empty() && (handle.is_empty() || slot),
+        "isolate" => hex(scope) && hex(ticket) && slot,
+        "release" => hex(scope) && ticket.is_empty() && slot,
+        "open" | "return" | "browser" => {
+            hex(scope)
+                && (ticket.is_empty() || hex(ticket))
+                && match action {
+                    "return" => slot,
+                    "browser" => handle.is_empty(),
+                    _ => handle.is_empty() || slot,
+                }
+        }
+        _ => false,
+    };
+    valid.then(|| format!("{scope}:{ticket}:{handle}"))
+}
+
+pub(crate) fn registration(copy: u64) -> i64 {
+    // SAFETY: main-thread only. Exposes a change counter, never a descriptor.
+    unsafe { sy_registration(copy) }
+}
+
+// These synchronous, picker-only calls run on GPUI's main thread. Keep
+// list reads independent of selection changes in either message queue.
+pub(crate) fn reserve(copy: u64, action: &str, scope: &str) -> u64 {
+    let selection = match action {
+        "panel" | "open" | "return" | "browser" => CString::new(scope).ok(),
+        "cancel" | "search" | "release" => None,
+        _ => return 0,
+    };
+    // SAFETY: the host copies the optional selection before returning.
+    unsafe {
+        sy_reserve(
+            copy,
+            action == "panel",
+            selection.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+        )
+    }
+}
+
+pub(crate) fn current(copy: u64, intent: u64, input: u64) -> bool {
+    // SAFETY: reads main-thread counters without reentering the mod.
+    unsafe { sy_current(copy, intent, input) }
+}
+
+pub(crate) fn composing(copy: u64) -> bool {
+    // SAFETY: reads the event monitor's snapshot, never calls into GPUI.
+    unsafe { sy_composing(copy) }
 }
 
 // GPUI's test platform has no NSWindow. Inject only the native pool's
@@ -138,7 +209,11 @@ impl AppWindow {
             return false;
         };
         self.copies.get(&overlay.slot).is_some_and(|copy| {
-            copy.inst.name == MOD && mods::send_command_to(copy.id, r#"{"escape":true}"#)
+            copy.inst.name == MOD
+                // SAFETY: main-thread dispatch. A test window without an
+                // AppKit mount still exercises the picker via its queue.
+                && (unsafe { sy_escape(copy.id) }
+                    || mods::send_command_to(copy.id, r#"{"escape":true}"#))
         })
     }
 
@@ -263,6 +338,7 @@ impl AppWindow {
         sender: Option<u64>,
         action: &str,
         scope: &str,
+        intent: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -272,11 +348,13 @@ impl AppWindow {
             self.run("mod.open", json!({"name": MOD}), window, cx);
         }
         let copy = self.sync_lavish(window, cx);
-        if copy == 0 || sender.is_some_and(|id| id != copy) {
+        if copy == 0
+            || sender.is_some_and(|id| id != copy)
+            || (intent != 0 && !current(copy, intent, 0))
+        {
             return;
         }
-        if !scope.is_empty() && (scope.len() != 64 || !scope.bytes().all(|c| c.is_ascii_hexdigit()))
-        {
+        if sender.is_none() && selection("panel", scope, "", "").is_none() {
             return;
         }
         let (Ok(action), Ok(scope)) = (CString::new(action), CString::new(scope)) else {
@@ -292,6 +370,30 @@ mod tests {
     use super::{ShellAction, review_keys};
     use gpui::prelude::*;
     use gpui::{Context, FocusHandle, KeyBinding, TestAppContext, Window, div};
+
+    #[test]
+    fn only_the_private_selection_format_can_reach_webkit() {
+        let scope = "a".repeat(64);
+        let ticket = "0".repeat(64);
+        assert!(super::selection("open", &scope, &ticket, "1").is_some());
+        assert!(super::selection("isolate", &scope, &ticket, "1").is_some());
+        assert!(super::selection("panel", &scope, "", "").is_some());
+        for (action, key, proof, handle) in [
+            ("present", scope.as_str(), "", ""),
+            ("panel", &scope, &ticket, ""),
+            ("release", &scope, "", "0"),
+            ("return", &scope, &ticket, ""),
+            ("isolate", &scope, "", "1"),
+            ("isolate", &scope, &ticket, ""),
+            ("browser", &scope, &ticket, "1"),
+            ("open", &scope, "https://example.invalid", ""),
+            ("open", &scope, &ticket, "1:2"),
+            ("open", "file:///tmp/report", "", ""),
+            ("cancel", &scope, "", ""),
+        ] {
+            assert!(super::selection(action, key, proof, handle).is_none());
+        }
+    }
 
     // Stand in for the native child after WebKit has declined a keystroke.
     // The overlay sees only actions the production wrapper propagates.
