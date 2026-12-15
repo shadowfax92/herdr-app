@@ -1,6 +1,17 @@
 // No visible window or browser. The policy matrix uses a fake transport and
 // the WebKit tests use the Bun runner's private loopback watcher.
+#import <Cocoa/Cocoa.h>
+#import <objc/runtime.h>
+static NSMutableArray<NSURL *> *launches;
+@interface TestLauncher : NSObject
+@end
+@implementation TestLauncher
++ (id)sharedWorkspace { return [TestLauncher new]; }
+- (BOOL)openURL:(NSURL *)url { [launches addObject:url]; return YES; }
+@end
+#define NSWorkspace TestLauncher
 #import "../src/window/lavish.m"
+#undef NSWorkspace
 
 @interface FixtureReview : SYReview
 @property NSInteger status, publicReads;
@@ -238,6 +249,14 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
         assert(![host handleEvent:local]);
         assert(host.intent == [direction[@"intent"] unsignedLongLongValue] && !currentReply(direction));
     }
+    // Idle A, both presses queued. A repeat adds no fact, while a local
+    // keystroke invalidates the whole run before dequeue.
+    for (int i=0; i<2; ++i) assert([host handleEvent:press(window, @"\uf701", 125, chord, NO)]);
+    assert([host handleEvent:press(window, @"\uf701", 125, chord, YES)]);
+    assert(([messages.lastObject[@"directions"] isEqual:@[@"ArrowDown", @"ArrowDown"]]));
+    NSDictionary *queuedPair = messages.lastObject;
+    assert(currentReply(queuedPair));
+    assert(![host handleEvent:press(window, @"t", 17, 0, NO)] && !currentReply(queuedPair));
     host.covered = YES;
     assert(![host handleEvent:next]);
     host.covered = NO;
@@ -260,6 +279,7 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
     NSDictionary *second = messages.lastObject;
     assert(!currentReply(first) && currentReply(second));
     assert([second[@"key"] isEqual:@"ArrowDown"] && [second[@"anchor"] isEqual:@"pending"]);
+    assert(([second[@"directions"] isEqual:@[@"ArrowDown", @"ArrowDown"]]));
     sy_reserve(1, false, "third");
     assert(!host.anchor && !currentReply(second));
     sy_request(1, "cancel", "");
@@ -329,6 +349,83 @@ static void checkRelease(WKWebView *web) {
     probe.crashed = NO;
     probe.capability = nil;
     [probe prepare:^(BOOL safe) { assert(!safe); }];
+}
+
+// Keep the actual resolver, validation, private session and openTarget
+// callbacks. Only the pinned test paths, OS capability and launcher differ.
+@interface PinnedHost : SYHost
+@end
+@implementation PinnedHost
+- (NSDictionary *)record { return self.installation; }
+@end
+
+static void checkTargets(NSWindow *window, NSDictionary *local) {
+    host = [PinnedHost new];
+    host.parent = window.contentView;
+    host.copyID = 1;
+    host.notify = capture;
+    messages = [NSMutableArray new];
+    launches = [NSMutableArray new];
+    NSString *root = NSFileManager.defaultManager.currentDirectoryPath;
+    NSString *script = [root stringByAppendingPathComponent:@"client"];
+    assert([@"#!/bin/sh\n/bin/cat target.json\n" writeToFile:script atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert(!chmod(script.fileSystemRepresentation, 0700));
+    NSString *scope = local[@"lavish_scope"], *ticket = [@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    host.installation = @{@"root":root, @"home":root, @"client":script, @"installation":scope,
+                          @"port":[NSURL URLWithString:local[@"lavish_url"]].port};
+    NSMutableDictionary *row = [local mutableCopy];
+    [row addEntriesFromDictionary:@{@"schema":@"shipyard.report-target.v1", @"installation":scope, @"binding":scope,
+        @"machine":@"", @"ticket":ticket, @"owner":@"review", @"page":@"page.html", @"opening":@1, @"state":@"open"}];
+    void (^save)(void) = ^{
+        assert([[NSJSONSerialization dataWithJSONObject:row options:0 error:nil] writeToFile:@"target.json" atomically:YES]);
+    };
+    save();
+    Method capability = class_getInstanceMethod(SYReview.class, @selector(supportsVerifiedReload));
+    IMP original = method_setImplementation(capability, imp_implementationWithBlock(^BOOL(id review){return NO;}));
+    setWatcher(@"initial", 1);
+    [host openTarget:scope ticket:ticket handle:nil browser:NO reload:NO];
+    waitFor(^BOOL{ return !host.target; });
+    assert([messages.lastObject[@"fallback"] isEqual:scope] && !launches.count && !host.pool.count);
+    [host openTarget:scope ticket:ticket handle:nil browser:YES reload:NO];
+    waitFor(^BOOL{ return !host.target; });
+    assert(launches.count == 1 && [launches[0].absoluteString isEqual:row[@"lavish_url"]]);
+    for (NSString *mode in @[@"wrong-home", @"public-changed"]) {
+        setWatcher(mode, 1);
+        [host openTarget:scope ticket:ticket handle:nil browser:YES reload:NO];
+        waitFor(^BOOL{ return !host.target; });
+        assert(launches.count == 1 && messages.lastObject[@"error"]);
+    }
+    imp_removeBlock(method_setImplementation(capability, original));
+
+    // A volatile document is never replaced by a newly resolved opening.
+    setWatcher(@"initial", 1);
+    [host openTarget:scope ticket:ticket handle:nil browser:NO reload:NO];
+    waitFor(^BOOL{ return !host.target; });
+    SYReview *held = host.activeReview;
+    assert(held && !held.capability);
+    checkJS(held.web, @"document.querySelector('textarea').value='volatile';true");
+    host.visible = nil;
+    [host isolate:held];
+    waitFor(^BOOL{ return held.isolated; });
+    row[@"ticket"] = scope;
+    save();
+    for (NSString *bad in @[@"99", @""]) {
+        [host openTarget:scope ticket:scope handle:bad browser:NO reload:NO];
+        assert(!host.visible && !host.target);
+    }
+    [host openTarget:scope ticket:ticket handle:held.handle browser:NO reload:NO];
+    waitFor(^BOOL{ return !host.target; });
+    assert(!host.visible);
+    [host openTarget:scope ticket:scope handle:held.handle browser:NO reload:NO];
+    waitFor(^BOOL{ return !host.target; });
+    assert(host.activeReview == held && [held.row[@"ticket"] isEqual:ticket]);
+    checkJS(held.web, @"document.querySelector('textarea').readOnly && document.querySelector('textarea').value==='volatile'");
+    host.visible = nil;
+    row[@"opening"] = @2;
+    save();
+    [host openTarget:scope ticket:scope handle:held.handle browser:NO reload:NO];
+    waitFor(^BOOL{ return !host.target; });
+    assert(!host.visible && host.pool[scope] == held && launches.count == 1);
 }
 
 static void checkWebKit(NSString *origin, NSDictionary *row) {
@@ -439,7 +536,7 @@ static void checkWebKit(NSString *origin, NSDictionary *row) {
     assert(host.registration < 0 && r.quarantined && !host.activeReview);
     host.seenFeed = YES;
     assert(!host.record);
-
+    checkTargets(window, local);
 }
 
 // A missing route, incompatible protocol or missing WebKit capability

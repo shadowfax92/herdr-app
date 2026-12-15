@@ -187,6 +187,14 @@ export default class Lavish extends View {
     const prior = index.catalog.get(this.highlight);
     const previous = index.positions.get(this.highlight);
     index.replace(rows);
+    // Ticket rotation is irreversible for an existing document. Cut its
+    // access even when hidden. Only Return can request a read-only view,
+    // using a current observation and the original handle together.
+    for (const r of index.held) {
+      if (r.ticket && !r.offline && !r.lost && !r.replaced &&
+          index.catalog.get(scopeOf(r))?.ticket !== r.ticket)
+        send("isolate", scopeOf(r), r.ticket, r.handle);
+    }
     this.updated = Date.now();
     this.failure = null;
     const current = index.catalog.get(this.highlight);
@@ -324,11 +332,16 @@ export default class Lavish extends View {
     const held = this.reports.held.find(r => scopeOf(r) === scope);
     const row = verb === "return" || (verb === "browser" && scope === this.visible) ?
       held : scope === this.external && this.offer ? this.offer : this.reports.catalog.get(scope) || held;
-    if (verb === "return" && !held) return;
+    if (verb === "return" && (!held || held.replaced)) return;
+    const observed = this.reports.catalog.get(scope);
+    if (verb === "return" && held.ticket && !observed?.ticket) {
+      this.status = "Reconnect and refresh to recover this editor.";
+      return;
+    }
     this.headerAction = this.external = this.offer = this.status = null;
     this.direct = verb === "panel";
     this.pending = scope;
-    this.pendingTicket = this.direct ? null : row?.ticket;
+    this.pendingTicket = this.direct ? null : verb === "return" ? observed?.ticket : row?.ticket;
     if (verb === "open" && this.reports.indices.has(scope)) this.select(scope);
     if (verb === "browser" || verb === "return") {
       send(verb, scope, this.pendingTicket, verb === "return" ? held.handle : "");
@@ -346,8 +359,12 @@ export default class Lavish extends View {
   }
 
   navigate(step, msg = {}) {
-    const anchor = msg.anchor || this.pending || this.external || (msg.web ? this.visible : this.highlight);
-    const scope = this.reports.neighbor(anchor, step);
+    // Only the last reply is current. Fold all its unconsumed physical
+    // keys over the current matches before requesting a single destination.
+    let scope = msg.anchor || this.pending || this.external || (msg.web ? this.visible : this.highlight);
+    if (msg.directions?.length) {
+      for (const key of msg.directions) scope = this.reports.neighbor(scope, key === "ArrowDown" ? 1 : -1);
+    } else scope = this.reports.neighbor(scope, step);
     if (scope) this.pick(scope);
     else this.cancel();
   }
@@ -373,7 +390,7 @@ export default class Lavish extends View {
       buttons.set("next", () => this.navigate(1));
     }
     const review = this.reports.held.find(r => scopeOf(r) === this.visible);
-    if (review && !review.replaced) buttons.set("browser", () => this.open(this.visible, "browser"));
+    if (review && !review.replaced && !review.offline) buttons.set("browser", () => this.open(this.visible, "browser"));
     buttons.set("close", () => this.dismiss());
     if (this.inputText) buttons.set("clear", () => this.input.set_value(""));
     if (this.external) {
@@ -480,6 +497,7 @@ export default class Lavish extends View {
     const freshness = (this.sources || []).map(s => machine(s) + " " + s.status +
       (s.age_ms == null ? "" : " " + Math.floor((s.age_ms + Date.now() - this.updated)/1000) + "s")).join(" · ");
     const state = review?.lost ? "Process exited" : review?.replaced ? "Installation or machine changed" :
+      review?.offline ? "Read-only recovery · Copy unsent work before release" :
       review?.unverified ? "Verifying…" : review?.changed ? "Review changed · Use browser" :
       review?.ended ? "Ended · read only" : "";
     const title = review ? ["#" + review.slot, label(review), state].filter(Boolean).join(" · ") : "Choose a report";
@@ -504,10 +522,10 @@ export default class Lavish extends View {
       .children(index.held.map(r => v_flex().flex_none().px(5)
         .child(h_flex().items_center().gap(2)
           .child(div().flex_1().min_w(0).truncate().child("#" + r.slot + " · " + r.id + " · " + machine(r)))
-          .child(action("return-" + r.handle, r.lost ? "Recover" : "Return", "Return to " + label(r)))
+          .child(action("return-" + r.handle, r.offline ? "Recover copy" : r.lost ? "Recover" : "Return", (r.offline ? "Recover read-only copy of " : "Return to ") + label(r)))
           .child(action("release-" + r.handle, "Release", "Release " + label(r))))
         .child(div().truncate().text_color(t.muted).text_size(11.5).child(
-          (r.replaced ? "Disconnected · " : "") + r.owner + " · " + r.page))))
+          (r.replaced ? "Disconnected · " : r.offline ? "Read-only · " : "") + r.owner + " · " + r.page))))
       .when(!!this.failure, el => el.child(div().px(6).flex_none().child(this.failure)))
       .when(!!failures.length, el => el.child(div().px(6).flex_none().truncate()
         .child(failures.map(s => machine(s) + " " + s.status).join(" · "))))

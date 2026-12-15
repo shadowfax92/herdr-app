@@ -1664,7 +1664,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 // Reserve before entering the window queue. A reply from the
                 // previous selection may already be waiting in nextCommand.
                 let intent = crate::window::lavish::reserve(copy, action, scope);
-                if intent != 0 || action == "refresh" {
+                // An observed revocation targets one exact handle. It must
+                // not cancel an unrelated selection or wait on its outcome.
+                if intent != 0 || matches!(action, "refresh" | "isolate") {
                     request(Request::Lavish { sender: Some(copy), action: action.into(), scope: payload, intent });
                 }
                 Ok(HostValue::Null)

@@ -20,14 +20,26 @@ export function instant(value) {
     const ms = Date.parse(value);
     return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 19) === value.slice(0, 19) ? ms : -Infinity;
   }
-  const m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d)(?::(\d\d)(?:[.,](\d+))?)?(Z|[+-]\d\d:?\d\d)$/.exec(value);
+  // Shipyard accepts ISO offsets down to the hour (+05) as well
+  // as compact, colon-separated and fractional-second offsets. Date.parse
+  // does not accept all those forms. Apply the signed offset to UTC.
+  const m = /^(\d{4}-\d\d-\d\d)T([\d:.,]+)(Z|[+-][\d:.,]+)$/.exec(value);
   if (!m) return -Infinity;
-  const zone = m[4].length === 5 ? m[4].slice(0, 3) + ":" + m[4].slice(3) : m[4];
-  const local = m[1] + ":" + (m[2] || "00");
+  // Both clocks use HH, HHMM or HHMMSS, with consistent separators.
+  const clock = /^(\d\d)(?:(:?)(\d\d)(?:\2(\d\d))?)?(?:[.,](\d+))?$/;
+  const time = clock.exec(m[2]);
+  const zone = clock.exec(m[3] === "Z" ? "00" : m[3].slice(1));
+  if (!time || !zone) return -Infinity;
+  const local = m[1] + "T" + time[1] + ":" + (time[3] || "00") + ":" + (time[4] || "00");
   const wall = Date.parse(local + "Z");
-  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 19) !== local ||
-      (zone !== "Z" && (+zone.slice(1, 3) > 23 || +zone.slice(4) > 59))) return -Infinity;
-  return Date.parse(local + zone) + Number("0." + (m[3] || "0")) * 1000;
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0, 19) !== local) return -Infinity;
+  // Match datetime.fromisoformat's microseconds and signed offset
+  // bounds. An offset with zero whole seconds is treated as UTC.
+  const fraction = parts => Number("0." + (parts[5] || "0").slice(0, 6));
+  const seconds = 3600 * zone[1] + 60 * (zone[3] || 0) + Number(zone[4] || 0);
+  if (seconds >= 86400) return -Infinity;
+  const offset = seconds ? (seconds + fraction(zone)) * (m[3][0] === "-" ? -1 : 1) : 0;
+  return wall + (fraction(time) - offset) * 1000;
 }
 
 function sources(page, fresh) {

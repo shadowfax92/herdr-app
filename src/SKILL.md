@@ -222,6 +222,8 @@ those files or the generated guide. The app rewrites them on start.
   With a current watcher and WebKit (macOS 12+), Lavish restores saved
   drafts and files for the exact review. Two views stay warm. If Lavish
   cannot confirm a save, Return to the protected editor and retry later.
+  After reconnecting, refresh and choose Recover copy to copy unsent text
+  from the same verified opening. The recovered view stays offline.
   An older installation keeps the preferred reports and two-view limit.
   Release and quit can lose unsaved edits. Open in browser verifies the
   target again and does not transfer drafts. With reviews open,

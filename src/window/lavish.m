@@ -100,6 +100,10 @@ typedef void (*SYDetach)(void *);
 @property(nonatomic, strong) SYReview *provisional, *freezing;
 @property(nonatomic, copy) NSString *anchor, *queued, *webAction, *panelScope;
 @property(nonatomic, strong) NSHashTable<NSEvent *> *webEvents;
+// Only physical directions accepted since the last reservation or other
+// input. WebKit may approve several before the picker sees even one.
+@property(nonatomic, strong) NSMutableArray<NSString *> *directions;
+@property(nonatomic) uint64_t webFloor;
 @property(nonatomic, strong) id resignObserver;
 @property(nonatomic) uint64_t intent, input, keyPresentation, event, sequence, registrationID;
 @property(nonatomic) BOOL composing, activated, seenFeed;
@@ -122,7 +126,7 @@ typedef void (*SYDetach)(void *);
 @property(nonatomic, copy) NSDictionary *capability, *challenge;
 @property(nonatomic, copy) NSArray *enrollment;
 @property(nonatomic) uint64_t used, registrationID;
-@property(nonatomic) BOOL cancelled, quarantined;
+@property(nonatomic) BOOL cancelled, quarantined, offline, isolated;
 @property(nonatomic) NSInteger slot;
 @property(nonatomic) BOOL ended, browserOnly;
 @property(nonatomic) NSInteger opening;
@@ -389,7 +393,14 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
                  "}else if(!e.ctrlKey&&!e.metaKey){"
                  "if(e.key==='Escape'&&!e.shiftKey)action='Escape';if(e.key==='Tab'&&e.shiftKey)action='Tab'}"
                  "const i=pending.findIndex(t=>t.action===action);"
-                 "if(i>=0)events.set(e,pending.splice(i,1)[0])},true)})()";
+                 "if(i>=0)events.set(e,pending.splice(i,1)[0])},true);"
+                 // During recovery, keep native selection and the isolated
+                 // shortcut checks but stop events before Lavish can edit.
+                 "for(const type of ['click','submit','beforeinput','cut','paste','drop','keydown'])"
+                 "window.addEventListener(type,e=>{if(!globalThis.lavishOffline)return;"
+                 "e.stopImmediatePropagation();if(type==='keydown'){globalThis.lavishLeave(e);"
+                 "if(e.key.startsWith('Arrow')||(e.metaKey&&['a','c'].includes(e.key)))return}"
+                 "e.preventDefault()},true)})()";
             [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:keys
                 injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:world]];
             // Register after Lavish's own listeners. An editor, selection,
@@ -398,8 +409,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
                 @"for(const type of ['paste','drop','change'])window.addEventListener(type,e=>{"
                  "if((e.clipboardData||e.dataTransfer||e.target).files?.length)"
                  "window.webkit.messageHandlers.leave.postMessage('file')},true);"
-                 "window.addEventListener('keydown',e=>{"
-                 "const ticket=globalThis.lavishKey(e);"
+                 "globalThis.lavishLeave=e=>{const ticket=globalThis.lavishKey(e);"
                  "if(!ticket||!ticket.input||e.isComposing||e.keyCode===229||e.defaultPrevented)return;"
                  "if(e.target!==document.body&&e.target!==document.getElementById('keySink'))return;"
                  "if(e.target.isContentEditable||!getSelection().isCollapsed||e.altKey)return;"
@@ -407,7 +417,8 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
                  "if((badge&&badge.textContent!=='NORMAL')||document.querySelector('dialog[open],"
                  "[role=dialog]:not([hidden]),#menuPanel:not([hidden]),.modal-backdrop:not([hidden])'))return;"
                  "for(const chip of document.querySelectorAll('.img-chip:not(.is-error)'))if(!chip.querySelector('img'))return;"
-                 "e.preventDefault();window.webkit.messageHandlers.leave.postMessage(ticket)})";
+                 "e.preventDefault();window.webkit.messageHandlers.leave.postMessage(ticket)};"
+                 "window.addEventListener('keydown',globalThis.lavishLeave)";
             [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:script
                 injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES inContentWorld:world]];
         }
@@ -613,7 +624,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
         ([dest isEqual:@"about:blank"] || [dest hasPrefix:[self.base stringByAppendingFormat:@"/page/%@/", self.key]] ||
         [withoutFragment isEqual:[self.base stringByAppendingFormat:@"/whiteboard/%@", self.key]] ||
         [dest hasPrefix:[self.base stringByAppendingFormat:@"/whiteboard/%@?", self.key]]));
-    if (self.quarantined || self.cancelled) allowed = NO;
+    if (self.quarantined || self.offline || self.cancelled) allowed = NO;
     if (action.targetFrame.mainFrame) {
         BOOL same = allowed && [dest isEqual:self.session];
         if (same && self.loadingResponse && action.navigationType == WKNavigationTypeOther) {
@@ -643,12 +654,12 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
 }
 - (void)webView:(WKWebView *)web runOpenPanelWithParameters:(WKOpenPanelParameters *)params
     initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *))done {
-    if (!frame.mainFrame || !web.window || self.host.activeReview != self || self.unverified || web.isHiddenOrHasHiddenAncestor) { done(nil); return; }
+    if (self.offline || !frame.mainFrame || !web.window || self.host.activeReview != self || self.unverified || web.isHiddenOrHasHiddenAncestor) { done(nil); return; }
     self.interaction.fileRevision++;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.allowsMultipleSelection = params.allowsMultipleSelection;
     [panel beginSheetModalForWindow:web.window completionHandler:^(NSModalResponse result) {
-        done(result == NSModalResponseOK ? panel.URLs : nil);
+        done(result == NSModalResponseOK && !self.offline ? panel.URLs : nil);
     }];
 }
 
@@ -657,7 +668,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
 - (void)resume {
     NSDictionary *request = self.challenge;
     self.challenge = nil;
-    if (request)
+    if (request && !self.offline)
         [self.web callAsyncJavaScript:@"return window.LavishDraftV1.resume(request)"
             arguments:@{@"request":request} inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
 }
@@ -668,7 +679,7 @@ static BOOL counter(id n) {
 }
 
 - (void)prepare:(void (^)(BOOL))done {
-    if (!self.capability || self.challenge || self.reloadBlocked || self.unverified || self.crashed ||
+    if (self.offline || !self.capability || self.challenge || self.reloadBlocked || self.unverified || self.crashed ||
         self.quarantined || self.navigation || self.probe || self.reload) { done(NO); return; }
     NSDictionary *request = @{@"document":self.capability[@"document"], @"opening":@(self.opening),
                               @"challenge":NSUUID.UUID.UUIDString};
@@ -687,7 +698,7 @@ static BOOL counter(id n) {
                 [proof[@"document"] isEqual:request[@"document"]] && positiveInteger(proof[@"opening"]) &&
                 [proof[@"opening"] isEqual:request[@"opening"]] && counter(proof[@"sequence"]) && counter(proof[@"revision"]) &&
                 [proof[@"status"] isEqual:@"safe"] && [proof[@"reason"] isEqual:@"committed"] &&
-                self.interaction.fileRevision == files && !self.crashed && !self.quarantined && !self.navigation);
+                self.interaction.fileRevision == files && !self.crashed && !self.quarantined && !self.offline && !self.navigation);
         }];
 }
 @end
@@ -741,7 +752,13 @@ static BOOL counter(id n) {
     // advancing input so the original direction can still reach the picker.
     if ((pickerKey || inWeb) && chord && e.isARepeat && !marked) return YES;
 
-    NSString *priorAnchor = self.keyPresentation == self.presentation ? self.anchor : nil;
+    BOOL continuing = chord && !marked && self.keyPresentation == self.presentation &&
+        inWeb == (self.webFloor != 0);
+    NSMutableArray *prior = continuing ? self.directions : nil;
+    NSString *priorAnchor = continuing ? self.anchor : nil;
+    uint64_t priorFloor = self.webFloor;
+    self.directions = nil;
+    self.webFloor = 0;
     self.input++;
     self.anchor = self.webAction = nil;
     // GPUI can bubble a key the IME declined, even after Input has
@@ -755,17 +772,24 @@ static BOOL counter(id n) {
     if (inWeb && pending) [self cancelPending];
     if (!key && self.focusRequested) self.focusRequested = NO;
     if (!key || marked) return NO;
+    NSString *direction = e.keyCode == 125 ? @"ArrowDown" : @"ArrowUp";
     if (chord && !inWeb) {
         if (pending) [self cancelPending];
         else { self.intent++; [self invalidateSelection]; }
         self.anchor = pending ?: priorAnchor;
         self.keyPresentation = self.presentation;
-        [self emit:@{@"key":e.keyCode == 125 ? @"ArrowDown" : @"ArrowUp", @"input":@(self.input),
+        self.directions = prior ?: [NSMutableArray new];
+        [self.directions addObject:direction];
+        [self emit:@{@"key":direction, @"input":@(self.input), @"directions":self.directions,
                      @"anchor":self.anchor ?: @""}];
         return YES;
     }
     if (inWeb && !e.isARepeat) {
-        if (chord) self.webAction = e.keyCode == 125 ? @"ArrowDown" : @"ArrowUp";
+        if (chord) {
+            self.webAction = direction;
+            self.directions = prior ?: [NSMutableArray new];
+            self.webFloor = prior ? priorFloor : self.input;
+        }
         else if (!flags && e.keyCode == 53) self.webAction = @"Escape";
         else if (flags == NSEventModifierFlagShift && e.keyCode == 48) self.webAction = @"Tab";
         if (self.webAction) {
@@ -801,10 +825,22 @@ static BOOL counter(id n) {
         web.window != self.parent.window || !web.window.isKeyWindow || web.window.attachedSheet ||
         ![responder isKindOfClass:NSView.class] || ![responder isDescendantOf:web]) return;
     NSString *key = message.body[@"action"];
-    if (![self.webAction isEqual:key] || self.keyPresentation != self.presentation ||
-        ![message.body[@"input"] isEqual:@(self.input)]) return;
+    if (!self.webAction || self.keyPresentation != self.presentation) return;
+    uint64_t input = [message.body[@"input"] unsignedLongLongValue];
+    if (self.webFloor) {
+        // The isolated top frame posts only eligible keys, in dispatch
+        // order. A delayed predecessor contributes to the current reply
+        // but cannot navigate by itself. Ignore duplicates and older runs.
+        if (input < self.webFloor || input > self.input ||
+            !([key isEqual:@"ArrowDown"] || [key isEqual:@"ArrowUp"]) ||
+            (input == self.input && ![self.webAction isEqual:key])) return;
+        [self.directions addObject:key];
+        self.webFloor = input + 1;
+        if (input != self.input) return;
+    } else if (input != self.input || ![self.webAction isEqual:key]) return;
     self.webAction = nil;
-    [self emit:@{@"key":key, @"web":@YES, @"anchor":self.anchor ?: @"", @"input":@(self.input)}];
+    [self emit:@{@"key":key, @"web":@YES, @"anchor":self.anchor ?: @"", @"input":@(self.input),
+                 @"directions":self.directions ?: @[]}];
 }
 
 - (void)emit:(NSDictionary *)message {
@@ -825,6 +861,8 @@ static BOOL counter(id n) {
     self.focusRequested = NO;
     self.desired = nil;
     self.target = self.queued = self.webAction = self.anchor = self.panelScope = nil;
+    self.directions = nil;
+    self.webFloor = 0;
     [self.freezing resume];
     self.freezing = nil;
     SYReview *pending = self.provisional;
@@ -864,6 +902,7 @@ static BOOL counter(id n) {
         item[@"handle"] = review.handle;
         item[@"used"] = @(review.used);
         item[@"replaced"] = @(review.quarantined);
+        item[@"offline"] = @(review.offline);
         item[@"unverified"] = @(review.unverified);
         item[@"slot"] = @(review.slot);
         item[@"owner"] = review.owner;
@@ -883,7 +922,7 @@ static BOOL counter(id n) {
 - (SYReview *)selectedReview {
     if (!self.copyID || self.covered || !self.visible || (self.compact && self.searching)) return nil;
     SYReview *review = self.pool[self.visible];
-    return review.crashed || review.quarantined ? nil : review;
+    return review.crashed || review.quarantined || (review.offline && !review.isolated) ? nil : review;
 }
 - (SYReview *)activeReview {
     SYReview *review = self.selectedReview;
@@ -926,13 +965,38 @@ static BOOL counter(id n) {
     if (r.quarantined) return;
     r.quarantined = YES;
     if (self.detach && r.web.window) self.detach((__bridge void *)r.web);
+    if (r == self.pool[self.visible ?: @""]) self.visible = nil;
+    [self isolate:r];
+}
+
+// A failed observation revokes the document, even while its view is
+// detached. The original view and its ticket are never rebound. Reconnect
+// can only reveal it for copying once both WebKit barriers have succeeded.
+- (void)isolate:(SYReview *)r {
+    if (!r || r.offline || r.crashed) return;
+    r.offline = YES;
+    if (r == self.pool[self.visible ?: @""]) {
+        if (self.detach && r.web.window) self.detach((__bridge void *)r.web);
+        self.visible = nil;
+    }
+    if (r == self.freezing) [self cancelPending];
     [r.web stopLoading];
     [r.client invalidateAndCancel];
-    if (r == self.pool[self.visible ?: @""]) self.visible = nil;
+    if (!r.quarantined) [self publish];
     NSString *rules = @"[{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"block\"}}]";
     [WKContentRuleListStore.defaultStore compileContentRuleListForIdentifier:@"lavish-revoked"
         encodedContentRuleList:rules completionHandler:^(WKContentRuleList *list, NSError *error) {
-            if (!error && list) [r.web.configuration.userContentController addContentRuleList:list];
+            if (error || !list) { [self quarantine:r]; [self publish]; return; }
+            [r.web.configuration.userContentController addContentRuleList:list];
+            if (r.quarantined) return;
+            [r.web evaluateJavaScript:@"globalThis.lavishOffline=true;window.stop();"
+                    "for(const e of document.querySelectorAll('textarea,input'))e.readOnly=true;"
+                    "for(const e of document.querySelectorAll('button,input[type=file]'))e.disabled=true;true"
+                inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id ok, NSError *err) {
+                    if (err || ![ok isEqual:@YES]) [self quarantine:r];
+                    else r.isolated = YES;
+                    [self publish];
+                }];
         }];
 }
 
@@ -980,7 +1044,7 @@ static BOOL counter(id n) {
     __weak SYHost *weak = self;
     review.interaction.link = ^(WKScriptMessage *message) {
         SYReview *active = weak.activeReview;
-        if (active.web == message.webView && [weak retains:active]) [active openLink:message];
+        if (!active.offline && active.web == message.webView && [weak retains:active]) [active openLink:message];
     };
     review.interaction.key = ^(WKScriptMessage *message) { [weak webKey:message]; };
     review.lost = ^{
@@ -1038,7 +1102,7 @@ static BOOL counter(id n) {
             return;
         }
         if (!safe || review.crashed || ![review.enrollment isEqual:enrollment(pin, review.row[@"machine"])] ||
-            (victim && (!victim.challenge || ![self retains:victim] ||
+            (victim && (victim.offline || !victim.challenge || ![self retains:victim] ||
                 (!reload && (victim.web.window || victim == self.pool[self.visible ?: @""]))))) {
             if (reload) [self fail:@"Report changed during reload."];
             else [self protect:victim];
@@ -1065,8 +1129,10 @@ static BOOL counter(id n) {
     self.target = scope;
     uint64_t intent = self.intent;
     if (![self live:intent pin:pin]) return;
-    if (old.quarantined || (old && ![old.row[@"ticket"] isEqual:ticket] && ticket.length)) {
-        [self fail:@"This opening changed. Check the retained report before releasing it."]; return;
+    BOOL recovering = old.offline || (old && ticket.length && ![old.row[@"ticket"] isEqual:ticket]);
+    if (old.quarantined || (recovering && (browser || reload || !ticket.length || ![old.handle isEqual:handle] ||
+        ![self retains:old] || old.unverified || old.navigation))) {
+        [self fail:@"Use the retained report’s recovery action after refreshing."]; return;
     }
     SYReview *victim = reload ? old : nil;
     BOOL full = !browser && !old && self.pool.count >= 2;
@@ -1084,12 +1150,17 @@ static BOOL counter(id n) {
         SYReview *r = row ? [[SYReview alloc] initWithRow:row] : nil;
         r.enrollment = enrollment(pin, row[@"machine"]);
         r.registrationID = self.registrationID;
-        if (!r || !r.enrollment || (old && (![old.row[@"ticket"] isEqual:row[@"ticket"]] ||
+        if (!r || !r.enrollment || (old && ((!recovering && ![old.row[@"ticket"] isEqual:row[@"ticket"]]) ||
             ![old.row[@"binding"] isEqual:row[@"binding"]] || ![old.enrollment isEqual:r.enrollment]))) {
             [self fail:@"Report changed. Refresh and select it again."]; return;
         }
-        if (!browser && !reload && old && !old.crashed) {
-            if ([self retains:old] && !old.unverified) [self show:old];
+        if (recovering) {
+            for (NSString *field in @[@"installation",@"binding",@"id",@"machine",@"lavish_url",@"owner",@"page",@"opening",@"state"]) {
+                if (![old.row[field] isEqual:row[field]]) { [self fail:@"Retained report identity changed."]; return; }
+            }
+            [self isolate:old];
+        } else if (!browser && !reload && old && !old.crashed) {
+            if ([self retains:old] && !old.unverified && !old.offline) [self show:old];
             else [self fail:@"Report no longer verified."];
             return;
         }
@@ -1102,7 +1173,7 @@ static BOOL counter(id n) {
             if (!browser && r.browserOnly) { [self offerBrowser:scope reason:@"fallback"]; return; }
             void (^verified)(NSString *) = ^(NSString *error) {
                 if (![self live:intent pin:pin]) return;
-                if (error || r.browserOnly) { [self fail:error ?: @"Unsupported report."]; return; }
+                if (error || (!browser && r.browserOnly)) { [self fail:error ?: @"Unsupported report."]; return; }
                 // Resolve after the slow work. A listener or enrollment
                 // replacement (even A to B to A) invalidates the ticket.
                 resolveTarget(pin, scope, row[@"ticket"], ^(NSDictionary *current) {
@@ -1110,9 +1181,21 @@ static BOOL counter(id n) {
                     for (NSString *field in @[@"installation",@"binding",@"ticket",@"id",@"machine",@"lavish_url",@"owner",@"page",@"opening",@"state"]) {
                         if (![row[field] isEqual:current[field]]) { [self fail:@"Report changed during load."]; return; }
                     }
-                    if (![r.enrollment isEqual:enrollment(pin, row[@"machine"])] ||
+                    if ((old.offline && !recovering) || ![r.enrollment isEqual:enrollment(pin, row[@"machine"])] ||
                         (row[@"editor"] != nil) != (current[@"editor"] != nil)) {
                         [self fail:@"Editor identity changed."]; return;
+                    }
+                    if (recovering) {
+                        // Revalidate the new selection independently. Never
+                        // load its response or grant into the retained view.
+                        if (!old.isolated || ![self retains:old] || ![old.handle isEqual:handle] ||
+                            old.unverified || old.navigation || ![old.web.URL.absoluteString isEqual:old.session] ||
+                            ![(old.sourceInstance ?: @"") isEqual:(r.sourceInstance ?: @"")]) {
+                            [self fail:@"Cannot verify this retained editor. Refresh and retry."];
+                            return;
+                        }
+                        [self show:old];
+                        return;
                     }
                     if (browser) {
                         [self invalidateSelection];
@@ -1131,7 +1214,7 @@ static BOOL counter(id n) {
                         }];
                 });
             };
-            if (browser) verified(nil);
+            if (browser || recovering) verified(nil);
             else {
                 if (!self.store) self.store = WKWebsiteDataStore.nonPersistentDataStore;
                 [r loadWithStore:self.store then:verified];
@@ -1143,7 +1226,7 @@ static BOOL counter(id n) {
 // Reload must flush before the replacement reads the editor. A hidden,
 // volatile or busy document remains intact until another verified attempt.
 - (void)reloadReview:(SYReview *)r {
-    if (self.target || self.queued || self.freezing || self.activeReview != r || ![self ownsKeyboard:r] ||
+    if (r.offline || self.target || self.queued || self.freezing || self.activeReview != r || ![self ownsKeyboard:r] ||
         self.parent.window.attachedSheet || !self.parent.window.isKeyWindow) return;
     if (![self retains:r] || !r.capability) { [r markChanged]; return; }
     [self invalidateSelection];
@@ -1492,6 +1575,13 @@ void sy_request(uint64_t copyID, const char *action, const char *selection) {
         return;
     }
     if (!strcmp(action, "refresh")) { [host refresh]; return; }
+    if (!strcmp(action, "isolate")) {
+        NSArray *parts = [value componentsSeparatedByString:@":"];
+        if (parts.count != 3) return;
+        SYReview *r = host.pool[parts[0]];
+        if ([r.handle isEqual:parts[2]] && [r.row[@"ticket"] isEqual:parts[1]]) [host isolate:r];
+        return;
+    }
     host.queued = nil;
     if (!strcmp(action, "search")) { [host search]; return; }
     if (!strcmp(action, "cancel")) return;
@@ -1512,6 +1602,9 @@ void sy_request(uint64_t copyID, const char *action, const char *selection) {
         if (browser || panel) [host resolve:scope browser:browser];
         else [host activate:scope browser:NO];
     } else if (panel || digest(ticket)) {
+        // An eviction nominee on open is not authority to recover that
+        // same scope. Only the dedicated Return action carries its handle.
+        if (!returning && host.pool[scope]) handle = nil;
         [host openTarget:scope ticket:ticket handle:handle browser:browser reload:NO];
     } else [host fail:@"Select a current report."];
 }

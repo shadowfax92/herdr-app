@@ -1149,6 +1149,8 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   Embedded editing requires a compatible watcher and verified WebKit loads
   (macOS 12+). The two live views can serve any number of reports. Lavish
   restores saved comments and files only for the same verified opening.
+  After a disconnect, refresh and choose Recover copy to read and copy
+  unsent text from that same opening. The recovered view stays offline.
   If a view cannot be saved, use Return to finish editing, retry the selection
   or explicitly Release it. Release and quit can lose tab-only or unsaved work.
   Open in browser rechecks the selection and leaves embedded drafts here.

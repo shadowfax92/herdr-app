@@ -69,6 +69,7 @@ pub(crate) fn selection(action: &str, scope: &str, ticket: &str, handle: &str) -
             scope.is_empty() && ticket.is_empty() && handle.is_empty()
         }
         "panel" => hex(scope) && ticket.is_empty() && (handle.is_empty() || slot),
+        "isolate" => hex(scope) && hex(ticket) && slot,
         "release" => hex(scope) && ticket.is_empty() && slot,
         "open" | "return" | "browser" => {
             hex(scope)
@@ -375,12 +376,15 @@ mod tests {
         let scope = "a".repeat(64);
         let ticket = "0".repeat(64);
         assert!(super::selection("open", &scope, &ticket, "1").is_some());
+        assert!(super::selection("isolate", &scope, &ticket, "1").is_some());
         assert!(super::selection("panel", &scope, "", "").is_some());
         for (action, key, proof, handle) in [
             ("present", scope.as_str(), "", ""),
             ("panel", &scope, &ticket, ""),
             ("release", &scope, "", "0"),
             ("return", &scope, &ticket, ""),
+            ("isolate", &scope, "", "1"),
+            ("isolate", &scope, &ticket, ""),
             ("browser", &scope, &ticket, "1"),
             ("open", &scope, "https://example.invalid", ""),
             ("open", &scope, &ticket, "1:2"),

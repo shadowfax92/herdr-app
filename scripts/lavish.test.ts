@@ -27,7 +27,10 @@ if (process.platform === "darwin") test("native Lavish handoff and watcher compa
           app: "shipyard-lavish", home: mode === "wrong-home" ? "/" : dir, protocol,
         });
         const state = { task: "WAVE-2", owner: mode === "wrong" ? "other" : "review",
-          opening, protocol, key, base_path: base };
+          opening, protocol, key, base_path: base, state: "open", page_name: "page.html",
+          port: Number(new URL(req.url).port) };
+        if (path === "/api/" + key + "/state") return Response.json(
+          mode === "public-changed" ? {...state,opening:opening+1} : state);
         if (path === base + "/api/" + key + "/state") return Response.json(state);
         if (path !== base + "/session/" + key) return new Response(null, { status: 404 });
         if (mode === "redirect") return Response.redirect(new URL("/health", req.url));
@@ -250,4 +253,46 @@ test("direct panel before the list arrives pins an exact browser offer", () => {
   expect(actions).toHaveLength(1);
   view.actions().get("external")();
   expect(actions.at(-1)).toEqual(["browser",a.lavish_scope,a.ticket,""]);
+});
+
+test("mixed pages preserve healthy rows and sort hour offsets as absolute instants", async () => {
+  const noon = "2026-12-15T12:00:00+05", utc = "2026-12-15T07:00:00Z";
+  expect(instant(noon)).toBe(instant(utc));
+  for (const local of ["02:00:00-05","12:30:00+0530","12:30:15+05:30:15","12:30:15.5+053015.5","07:00:00+00:00:00.5"])
+    expect(instant("2026-12-15T"+local)).toBe(instant(utc));
+  for (const invalid of ["12:00:00+24", "12:00:00+0500:30", "12:0000+05"])
+    expect(instant("2026-12-15T"+invalid)).toBe(-Infinity);
+  const pages = feed(page([row(1,utc)],0,3),page([row(2,noon),row(3,"2026-12-15T07:01:00Z")],1,3));
+  const data = await readReports(pages.host,()=>true,false);
+  expect(popup(data.rows).view.reports.eligible).toEqual([3,1,2].map(token));
+});
+
+test("the current reply folds each queued direction once, just like sequential navigation", () => {
+  for (const web of [true,false]) {
+    const {view,actions,intent} = popup();
+    view.visible=a.lavish_scope;
+    const one={event:1,key:"ArrowDown",web,directions:["ArrowDown"],intent:0};
+    const two={...one,event:2,intent:intent(),directions:["ArrowDown","ArrowDown"]};
+    view.receive(one); view.receive(two); view.receive(two);
+    expect(view.pending).toBe(c.lavish_scope);
+    expect(actions).toEqual([["open",c.lavish_scope,c.ticket,""]]);
+    const sequential=popup().view;
+    sequential.visible=a.lavish_scope;
+    sequential.receive({key:"ArrowDown",web});
+    sequential.receive({key:"ArrowDown",web});
+    expect(sequential.pending).toBe(c.lavish_scope);
+  }
+});
+
+test("Return after an outage pairs the retained handle with only a current ticket", () => {
+  const {view,actions} = popup();
+  view.receive({retained:[{...a,handle:"8"}],visible:b.lavish_scope});
+  view.replace([{...a,ticket:null},b]);
+  view.actions().get("return-8")();
+  expect(actions.filter(a=>a[0]==="isolate")).toEqual([["isolate",a.lavish_scope,a.ticket,"8"]]);
+  expect(actions.some(a=>a[0]==="return")).toBe(false);
+  view.receive({retained:[{...a,handle:"8",offline:true}],visible:b.lavish_scope});
+  view.replace([{...a,ticket:c.ticket},b]);
+  view.actions().get("return-8")();
+  expect(actions.at(-1)).toEqual(["return",a.lavish_scope,c.ticket,"8"]);
 });
