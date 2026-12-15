@@ -218,14 +218,15 @@ those files or the generated guide. The app rewrites them on start.
   Return or click a result. ⌃⌘↓ goes older and ⌃⌘↑ newer, wrapping over
   available matches. ⌘L selects search. Tab and Shift-Tab traverse actions.
   Shift-Tab from an idle page returns to search. Escape backs out one step.
-  ⌘W dismisses without releasing editors. Refresh rechecks the sources.
+  ⌘W dismisses and keeps editors open. Refresh rechecks the sources.
   With a current watcher and WebKit (macOS 12+), Lavish restores saved
-  drafts and files for the exact review. Two views stay warm. If Lavish
-  cannot confirm a save, Return to the protected editor and retry later.
-  After reconnecting, refresh and choose Recover copy to copy unsent text
-  from the same verified opening. The recovered view stays offline.
-  An older installation keeps the preferred reports and two-view limit.
-  Release and quit can lose unsaved edits. Open in browser verifies the
+  drafts and files for the exact review. Select any available report to
+  open it in place. Select an earlier report to resume editing or use
+  Return if it's outside the filter. Older installations list preferred
+  reports only and keep tab-only edits open.
+  After reconnecting, refresh and select the report or choose Recover copy
+  to copy unsent text from the same verified opening. The view stays offline.
+  Quitting can lose unsaved edits. Open in browser verifies the
   target again and does not transfer drafts. With reviews open,
   Herdr's Quit menu (⌘Q by default) and in-app quit, restart and update commands ask for
   confirmation. `herdr-app do` refuses those commands. Dock quit and system

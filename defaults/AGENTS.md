@@ -1147,17 +1147,18 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
   move between controls. Shift-Tab from an idle report returns to search.
   Escape backs out one step. ⌘W dismisses the popup and keeps the editors.
   Embedded editing requires a compatible watcher and verified WebKit loads
-  (macOS 12+). The two live views can serve any number of reports. Lavish
-  restores saved comments and files only for the same verified opening.
-  After a disconnect, refresh and choose Recover copy to read and copy
-  unsent text from that same opening. The recovered view stays offline.
-  If a view cannot be saved, use Return to finish editing, retry the selection
-  or explicitly Release it. Release and quit can lose tab-only or unsaved work.
+  (macOS 12+). Selecting another report opens it in place, even with
+  unsaved edits. Select the original report to resume, or use Return if
+  it's outside the filter. Lavish keeps tab-only edits open and restores
+  saved comments and files only for the same verified opening.
+  After a disconnect, refresh and select the report or choose Recover copy
+  to copy unsent text from that same opening. The recovered view stays offline.
+  Quitting can lose tab-only or unsaved work.
   Open in browser rechecks the selection and leaves embedded drafts here.
   Keep review links out of settings, command arguments and layouts.
   With reviews retained, Herdr's
   Quit menu (⌘Q by default) and in-app quit, restart and update commands ask for confirmation.
-  `herdr-app do` refuses those commands until release. A Dock quit or system
+  `herdr-app do` refuses those commands while reports are open. A Dock quit or system
   shutdown can bypass the warning.
 - `"palette"` in `mod.json` adds entries each time the command palette opens.
   For example, `"palette": [{ "title": "TUI sessions", "command": "mod.open", "args": { "name": "tui-sessions" }, "words": "agents" }]`.

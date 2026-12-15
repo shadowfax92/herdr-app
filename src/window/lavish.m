@@ -74,9 +74,10 @@ static BOOL matches(NSString *s, NSString *pattern) {
 }
 @end
 
-// The popup is disposable. Its session pool is not. A revision invalidates
-// async work on search, superseding selections, dismissal and app switching.
-// Only the mod receives status messages, never any content in the WKWebView.
+// The session pool outlives the popup. Legacy callbacks check revision.
+// Modern replies keep the selection's intent through success or failure so
+// the mod can consume them. Cancellation advances it and clears the target.
+// Background cleanup instead belongs to a single retained document.
 typedef void (*SYNotify)(uint64_t, const char *);
 typedef void (*SYDetach)(void *);
 
@@ -87,6 +88,7 @@ typedef void (*SYDetach)(void *);
 @property(nonatomic, strong) NSDictionary *catalog;
 @property(nonatomic, copy) NSString *home, *installPath, *visible, *target;
 @property(nonatomic, strong) NSDictionary *installation, *bindings;
+@property(nonatomic, strong) NSOperationQueue *resolutions;
 @property(nonatomic, strong) WKWebsiteDataStore *store;
 @property(nonatomic, copy) void (^desired)(void);
 @property(nonatomic) uint64_t copyID, revision, snapshot, presentation;
@@ -127,7 +129,6 @@ typedef void (*SYDetach)(void *);
 @property(nonatomic, copy) NSArray *enrollment;
 @property(nonatomic) uint64_t used, registrationID;
 @property(nonatomic) BOOL cancelled, quarantined, offline, isolated;
-@property(nonatomic) NSInteger slot;
 @property(nonatomic) BOOL ended, browserOnly;
 @property(nonatomic) NSInteger opening;
 @property(nonatomic, strong) WKWebView *web;
@@ -396,9 +397,10 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
                  "if(i>=0)events.set(e,pending.splice(i,1)[0])},true);"
                  // During recovery, keep native selection and the isolated
                  // shortcut checks but stop events before Lavish can edit.
-                 "for(const type of ['click','submit','beforeinput','cut','paste','drop','keydown'])"
+                 "for(const type of ['pointerdown','click','submit','beforeinput','cut','paste','drop','keydown'])"
                  "window.addEventListener(type,e=>{if(!globalThis.lavishOffline)return;"
-                 "e.stopImmediatePropagation();if(type==='keydown'){globalThis.lavishLeave(e);"
+                 "e.stopImmediatePropagation();if(type==='pointerdown')return;"
+                 "if(type==='keydown'){globalThis.lavishLeave(e);"
                  "if(e.key.startsWith('Arrow')||(e.metaKey&&['a','c'].includes(e.key)))return}"
                  "e.preventDefault()},true)})()";
             [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:keys
@@ -548,7 +550,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
         SYBootstrap result = error ? SYInvalid : [expected checkBootstrap:info];
         if (self.reload) {
             // Once committed, complete verification even while hidden. Only
-            // update this slot's metadata. Never select it or move focus.
+            // update this review's metadata. Never select it or move focus.
             if (result == SYSupported && [self.host retains:self]) {
                 self.opening = expected.opening;
                 self.page = expected.page;
@@ -708,6 +710,10 @@ static BOOL counter(id n) {
 - (instancetype)init {
     if (!(self = [super init])) return nil;
     _pool = [NSMutableDictionary new];
+    // Shipyard admits eight client connections shared with catalog reads.
+    // A burst of obsolete selections must leave room for the latest click.
+    _resolutions = [NSOperationQueue new];
+    _resolutions.maxConcurrentOperationCount = 2;
     _webEvents = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
     return self;
 }
@@ -855,6 +861,9 @@ static BOOL counter(id n) {
     if (json) self.notify(self.copyID, [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
 }
 - (void)invalidateSelection {
+    // Skip queued lookups. Already-running clients finish independently
+    // and their callbacks still have to pass the main-thread intent check.
+    [self.resolutions cancelAllOperations];
     self.revision++;
     self.input++;
     self.detachedKeyboardOwner = nil;
@@ -904,7 +913,6 @@ static BOOL counter(id n) {
         item[@"replaced"] = @(review.quarantined);
         item[@"offline"] = @(review.offline);
         item[@"unverified"] = @(review.unverified);
-        item[@"slot"] = @(review.slot);
         item[@"owner"] = review.owner;
         item[@"page"] = review.page;
         item[@"ended"] = @(review.ended);
@@ -912,7 +920,7 @@ static BOOL counter(id n) {
         item[@"changed"] = @(review.reloadBlocked);
         [retained addObject:item];
     }
-    [retained sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"slot" ascending:YES]]];
+    [retained sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"used" ascending:NO]]];
     [self emit:@{@"retained":retained, @"visible":self.visible ?: @"", @"compact":@(self.compact),
                  @"searching":@(self.searching), @"activated":@(self.activated)}];
     self.activated = NO;
@@ -943,6 +951,8 @@ static BOOL counter(id n) {
     [self publish];
 }
 - (void)show:(SYReview *)review {
+    // A return outranks background cleanup, even if the proof is in flight.
+    [review resume];
     self.presentation++;
     if (!review.handle) review.handle = [NSString stringWithFormat:@"%llu", ++self.sequence];
     review.used = ++self.sequence;
@@ -959,8 +969,8 @@ static BOOL counter(id n) {
 
 - (NSDictionary *)record { return registration(self.installPath, !self.seenFeed); }
 
-// A changed registration revokes even dormant views. Keep the objects for
-// explicit release, but detach them and block network activity immediately.
+// A changed registration revokes even dormant views. Keep the original
+// documents detached and never associate them with another installation.
 - (void)quarantine:(SYReview *)r {
     if (r.quarantined) return;
     r.quarantined = YES;
@@ -980,6 +990,9 @@ static BOOL counter(id n) {
         self.visible = nil;
     }
     if (r == self.freezing) [self cancelPending];
+    // Retire a detached editor's challenge without invoking page resume,
+    // which would restart uploads and polling after authority was revoked.
+    [r resume];
     [r.web stopLoading];
     [r.client invalidateAndCancel];
     if (!r.quarantined) [self publish];
@@ -989,9 +1002,16 @@ static BOOL counter(id n) {
             if (error || !list) { [self quarantine:r]; [self publish]; return; }
             [r.web.configuration.userContentController addContentRuleList:list];
             if (r.quarantined) return;
+            // A freeze may have made the body inert before its reply arrived.
+            // Restore native selection only behind both barriers. Keep the
+            // controls read-only through focus-driven chrome repaints.
             [r.web evaluateJavaScript:@"globalThis.lavishOffline=true;window.stop();"
-                    "for(const e of document.querySelectorAll('textarea,input'))e.readOnly=true;"
-                    "for(const e of document.querySelectorAll('button,input[type=file]'))e.disabled=true;true"
+                    "const lock=()=>{"
+                    "for(const e of document.querySelectorAll('textarea,input'))if(!e.readOnly)e.readOnly=true;"
+                    "for(const e of document.querySelectorAll('button,input[type=file]'))if(!e.disabled)e.disabled=true;"
+                    "if(document.body.inert)document.body.inert=false};"
+                    "lock();new MutationObserver(lock).observe(document.body,{subtree:true,childList:true,"
+                    "attributeFilter:['disabled','readonly','inert']});true"
                 inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id ok, NSError *err) {
                     if (err || ![ok isEqual:@YES]) [self quarantine:r];
                     else r.isolated = YES;
@@ -1037,8 +1057,6 @@ static BOOL counter(id n) {
 }
 
 - (void)adopt:(SYReview *)review {
-    SYReview *other = self.pool.allValues.firstObject;
-    review.slot = other.slot == 1 ? 2 : 1;
     self.pool[review.row[@"lavish_scope"]] = review;
     review.host = self;
     __weak SYHost *weak = self;
@@ -1073,13 +1091,36 @@ static BOOL counter(id n) {
         @[@"id", @"machine", @"owner", @"page", @"ticket", @"lavish_scope"]];
 }
 
-- (void)protect:(SYReview *)victim {
-    NSString *scope = self.target;
-    NSDictionary *offer = self.browserOffer;
-    [self invalidateSelection];
-    self.searching = YES;
-    [self publish];
-    [self emit:@{@"full":scope, @"ticket":offer[@"ticket"], @"offer":offer, @"blocked":victim ? @(victim.slot) : @"1 or #2"}];
+// A picker nomination is only a hint. The hidden editor owns this freeze,
+// independent of the foreground selection and its separate reload challenge.
+// Recheck attachment and authority on the main thread immediately before
+// removal. A busy or unresponsive editor stays available on its original handle.
+- (BOOL)canRecycle:(SYReview *)r {
+    NSString *scope = r.row[@"lavish_scope"];
+    return r.capability && !r.offline && !r.unverified && !r.reloadBlocked && !r.web.window && r != self.freezing &&
+        ![scope isEqual:self.visible] && ![scope isEqual:self.target] && ![scope isEqual:self.queued] &&
+        [self retains:r];
+}
+
+- (void)recycle:(SYReview *)r {
+    if (r.challenge || ![self canRecycle:r]) return;
+    [r prepare:^(BOOL safe) {
+        if (!safe || ![self canRecycle:r]) {
+            [r resume];
+            return;
+        }
+        r.challenge = nil;
+        [self.pool removeObjectForKey:r.row[@"lavish_scope"]];
+        [self publish];
+    }];
+    // Never let a timeout thaw a subsequent freeze or keep an evicted
+    // WebKit process alive until the timer fires.
+    NSDictionary *request = r.challenge;
+    if (!request) return;
+    __weak SYReview *editor = r;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (editor.challenge == request) [editor resume];
+    });
 }
 
 // Search may share the wide popup with an attached document. A watcher
@@ -1089,37 +1130,25 @@ static BOOL counter(id n) {
     return [responder isKindOfClass:NSView.class] && [responder isDescendantOf:review.web];
 }
 
-// A switch can provision one more document, but only the picker nominates
-// a hidden handle for eviction. No await separates the final check and swap.
-- (void)commit:(SYReview *)review victim:(SYReview *)victim reload:(BOOL)reload {
+// Opening never depends on another editor's save. Only a reload replaces
+// a live document in place and therefore requires its own frozen proof.
+- (void)commit:(SYReview *)review replacing:(SYReview *)old {
     NSString *scope = review.row[@"lavish_scope"];
-    uint64_t intent = self.intent;
-    NSDictionary *pin = self.installation;
-    void (^finish)(BOOL) = ^(BOOL safe) {
-        if (![self live:intent pin:pin]) return;
-        if (reload && (!safe || victim != self.activeReview || ![self ownsKeyboard:victim])) {
+    if (review.crashed || ![review.enrollment isEqual:enrollment(self.installation, review.row[@"machine"])] ||
+        (self.pool[scope] && !self.pool[scope].crashed && self.pool[scope] != old)) {
+        [self fail:@"Report changed during load."];
+        return;
+    }
+    if (old) {
+        if (old != self.freezing || old != self.activeReview || ![self ownsKeyboard:old] ||
+            old.offline || !old.challenge || ![self retains:old]) {
             [self fail:@"Reload deferred. Return to the report to retry."];
             return;
         }
-        if (!safe || review.crashed || ![review.enrollment isEqual:enrollment(pin, review.row[@"machine"])] ||
-            (victim && (victim.offline || !victim.challenge || ![self retains:victim] ||
-                (!reload && (victim.web.window || victim == self.pool[self.visible ?: @""]))))) {
-            if (reload) [self fail:@"Report changed during reload."];
-            else [self protect:victim];
-            return;
-        }
-        if (victim) {
-            self.freezing = nil;
-            victim.challenge = nil;
-            [self.pool removeObjectForKey:victim.row[@"lavish_scope"]];
-        }
-        if (self.pool[scope].crashed) [self.pool removeObjectForKey:scope];
-        [self adopt:review];
-    };
-    if (victim && !reload) {
-        self.freezing = victim;
-        [victim prepare:finish];
-    } else finish(YES);
+        self.freezing = nil;
+        old.challenge = nil;
+    }
+    [self adopt:review];
 }
 
 - (void)openTarget:(NSString *)scope ticket:(NSString *)ticket handle:(NSString *)handle
@@ -1132,20 +1161,14 @@ static BOOL counter(id n) {
     BOOL recovering = old.offline || (old && ticket.length && ![old.row[@"ticket"] isEqual:ticket]);
     if (old.quarantined || (recovering && (browser || reload || !ticket.length || ![old.handle isEqual:handle] ||
         ![self retains:old] || old.unverified || old.navigation))) {
-        [self fail:@"Use the retained report’s recovery action after refreshing."]; return;
-    }
-    SYReview *victim = reload ? old : nil;
-    BOOL full = !browser && !old && self.pool.count >= 2;
-    if (full) {
-        for (SYReview *r in self.pool.allValues)
-            if ([r.handle isEqual:handle] && !r.web.window && r != self.pool[self.visible ?: @""]) victim = r;
+        [self fail:@"Report identity unavailable. Refresh and try again."]; return;
     }
     // The watchdog covers the subprocess, network, WebKit and both async
     // editor calls. Invalidation resumes any surviving challenge.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (self.intent == intent && self.target) [self fail:@"Report timed out. Retry."];
     });
-    resolveTarget(pin, scope, ticket, ^(NSDictionary *row) {
+    resolveTarget(self.resolutions, pin, scope, ticket, ^(NSDictionary *row) {
         if (![self live:intent pin:pin]) return;
         SYReview *r = row ? [[SYReview alloc] initWithRow:row] : nil;
         r.enrollment = enrollment(pin, row[@"machine"]);
@@ -1166,17 +1189,16 @@ static BOOL counter(id n) {
         }
         self.provisional = r;
         r.host = self;
-        if (full && (!victim || ![self retains:victim])) { [self protect:victim]; return; }
         [r verify:pin[@"home"] browser:browser then:^(NSString *problem) {
             if (![self live:intent pin:pin]) return;
             if (problem) { [self fail:problem]; return; }
-            if (!browser && r.browserOnly) { [self offerBrowser:scope reason:@"fallback"]; return; }
+            if (!browser && r.browserOnly) { [self offerBrowser:scope]; return; }
             void (^verified)(NSString *) = ^(NSString *error) {
                 if (![self live:intent pin:pin]) return;
                 if (error || (!browser && r.browserOnly)) { [self fail:error ?: @"Unsupported report."]; return; }
                 // Resolve after the slow work. A listener or enrollment
                 // replacement (even A to B to A) invalidates the ticket.
-                resolveTarget(pin, scope, row[@"ticket"], ^(NSDictionary *current) {
+                resolveTarget(self.resolutions, pin, scope, row[@"ticket"], ^(NSDictionary *current) {
                     if (![self live:intent pin:pin]) return;
                     for (NSString *field in @[@"installation",@"binding",@"ticket",@"id",@"machine",@"lavish_url",@"owner",@"page",@"opening",@"state"]) {
                         if (![row[field] isEqual:current[field]]) { [self fail:@"Report changed during load."]; return; }
@@ -1204,13 +1226,13 @@ static BOOL counter(id n) {
                         else [self fail:@"Browser unavailable."];
                         return;
                     }
-                    if (!r.capability) { [self commit:r victim:victim reload:reload]; return; }
+                    if (!r.capability) { [self commit:r replacing:reload ? old : nil]; return; }
                     [r.web callAsyncJavaScript:@"return await window.LavishDraftV1.activate(documentId)"
                         arguments:@{@"documentId":r.capability[@"document"]} inFrame:nil inContentWorld:WKContentWorld.pageWorld
                         completionHandler:^(id active, NSError *err) {
                             if (![self live:intent pin:pin]) return;
                             if (err || active != (__bridge id)kCFBooleanTrue) { [self fail:@"Could not restore the saved editor."]; return; }
-                            [self commit:r victim:victim reload:reload];
+                            [self commit:r replacing:reload ? old : nil];
                         }];
                 });
             };
@@ -1286,7 +1308,7 @@ static BOOL counter(id n) {
                 [self emit:@{@"legacyError":@YES}]; [self fail:@"Task list unavailable."]; return;
             }
             if (![self.installation isEqual:install]) {
-                [self fail:@"Installation changed. Finish or release open reports first."]; return;
+                [self fail:@"Installation changed. Refresh and select the report again."]; return;
             }
             // Share only this installation's ephemeral preferences, including
             // explicit Vim choices. Session storage remains per top-level view.
@@ -1358,12 +1380,12 @@ static BOOL counter(id n) {
 
 // A panel selection can arrive while an earlier review fills a compact
 // popup. Bring back the rail so its named browser action remains visible.
-- (void)offerBrowser:(NSString *)scope reason:(NSString *)reason {
+- (void)offerBrowser:(NSString *)scope {
     NSDictionary *offer = self.browserOffer;
     [self invalidateSelection];
     self.searching = YES;
     [self publish];
-    [self emit:@{reason:scope, @"blocked":@"1 or #2", @"ticket":offer[@"ticket"] ?: @"", @"offer":offer ?: NSNull.null}];
+    [self emit:@{@"fallback":scope, @"ticket":offer[@"ticket"] ?: @"", @"offer":offer ?: NSNull.null}];
 }
 
 // The mod names a row by a digest issued by the laptop. Never accept a URL,
@@ -1385,22 +1407,20 @@ static BOOL counter(id n) {
     if (!browser) self.presentation++;
     uint64_t request = ++self.revision;
     self.target = nil;
-    if (old && !browser) {
-        if (old.crashed) [self fail:@"Web process exited. Unsent changes may be lost. Release before reloading."];
-        else [self show:old];
+    if (old && !browser && !old.crashed) {
+        [self show:old];
         return;
     }
     if (![self.installation isEqual:[self record]]) {
-        [self fail:@"Installation changed. Finish or release open reports first."]; return;
+        [self fail:@"Installation changed. Refresh and select the report again."]; return;
     }
-    if (!browser && self.pool.count >= 2) {
-        [self offerBrowser:scope reason:@"full"]; return;
-    }
+    // A pre-feed watcher cannot prove its tab-only edits are durable.
+    // Keep each original view alive and reuse it on subsequent selections.
     self.target = scope;
     SYReview *review = [[SYReview alloc] initWithRow:row];
     self.provisional = review;
     // Bound the lifetime of loads whose navigation delegate never fires.
-    // A cancelled request may complete, but cannot claim a retained slot.
+    // A cancelled request may complete, but cannot replace the selected report.
     __weak SYReview *pending = review;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if (pending.ready) {
@@ -1424,7 +1444,7 @@ static BOOL counter(id n) {
         }
         if (review.browserOnly) {
             self.target = nil;
-            [self offerBrowser:scope reason:@"fallback"];
+            [self offerBrowser:scope];
             return;
         }
         [review loadWithStore:self.store then:^(NSString *error) {
@@ -1436,28 +1456,9 @@ static BOOL counter(id n) {
             if (error || ![self.installation isEqual:[self record]]) {
                 [self fail:error ?: @"Installation changed."]; return;
             }
-            if (review.browserOnly) { [self offerBrowser:scope reason:@"fallback"]; return; }
+            if (review.browserOnly) { [self offerBrowser:scope]; return; }
             [self adopt:review];
         }];
-    }];
-}
-- (void)releaseReview:(NSString *)scope handle:(NSString *)handle {
-    SYReview *r = self.pool[scope];
-    if (![r.handle isEqual:handle] || !self.parent.window.isKeyWindow || self.parent.window.attachedSheet) return;
-    uint64_t copy = self.copyID;
-    NSWindow *window = self.parent.window;
-    NSAlert *alert = [NSAlert new];
-    alert.messageText = [NSString stringWithFormat:@"Release #%ld · %@ on %@?", (long)r.slot, r.row[@"id"], [r.row[@"machine"] length] ? r.row[@"machine"] : @"Laptop"];
-    alert.informativeText = [NSString stringWithFormat:@"%@ · %@\n\nUnsent comments and attachments may be lost. Dismiss the popup instead to keep them.", r.owner, r.page];
-    [alert addButtonWithTitle:@"Cancel"]; [alert addButtonWithTitle:@"Release"];
-    [alert beginSheetModalForWindow:self.parent.window completionHandler:^(NSModalResponse response) {
-        if (response != NSAlertSecondButtonReturn || self.pool[scope] != r || ![r.handle isEqual:handle] ||
-            self.copyID != copy || self.parent.window != window || self.covered) return;
-        [self search];
-        [self.pool removeObjectForKey:scope];
-        if ([self.visible isEqual:scope]) self.visible = nil;
-        [self publish];
-        if (self.installation[@"legacy"]) [self refresh];
     }];
 }
 @end
@@ -1575,11 +1576,13 @@ void sy_request(uint64_t copyID, const char *action, const char *selection) {
         return;
     }
     if (!strcmp(action, "refresh")) { [host refresh]; return; }
-    if (!strcmp(action, "isolate")) {
+    if (!strcmp(action, "isolate") || !strcmp(action, "recycle")) {
         NSArray *parts = [value componentsSeparatedByString:@":"];
         if (parts.count != 3) return;
         SYReview *r = host.pool[parts[0]];
-        if ([r.handle isEqual:parts[2]] && [r.row[@"ticket"] isEqual:parts[1]]) [host isolate:r];
+        if (![r.handle isEqual:parts[2]] || ![r.row[@"ticket"] isEqual:parts[1]]) return;
+        if (!strcmp(action, "isolate")) [host isolate:r];
+        else [host recycle:r];
         return;
     }
     host.queued = nil;
@@ -1588,9 +1591,8 @@ void sy_request(uint64_t copyID, const char *action, const char *selection) {
     NSArray *args = [value componentsSeparatedByString:@":"];
     if (args.count != 3 || !digest(args[0])) return;
     NSString *scope = args[0], *ticket = args[1], *handle = args[2];
-    if (!strcmp(action, "release")) { [host releaseReview:scope handle:handle]; return; }
     BOOL browser = !strcmp(action, "browser"), panel = !strcmp(action, "panel");
-    BOOL returning = !strcmp(action, "return");
+    BOOL returning = !strcmp(action, "return") || (panel && handle.length);
     if (!browser && !panel && !returning && strcmp(action, "open")) return;
     if (returning && ![host.pool[scope].handle isEqual:handle]) { [host fail:@"Retained view changed."]; return; }
     if (!host.installation || ![host.installation isEqual:host.record]) { [host fail:@"Check the Shipyard installation."]; return; }
@@ -1602,9 +1604,8 @@ void sy_request(uint64_t copyID, const char *action, const char *selection) {
         if (browser || panel) [host resolve:scope browser:browser];
         else [host activate:scope browser:NO];
     } else if (panel || digest(ticket)) {
-        // An eviction nominee on open is not authority to recover that
-        // same scope. Only the dedicated Return action carries its handle.
-        if (!returning && host.pool[scope]) handle = nil;
+        // Only explicit returns and panel recovery carry an editor handle.
+        if (!returning) handle = nil;
         [host openTarget:scope ticket:ticket handle:handle browser:browser reload:NO];
     } else [host fail:@"Select a current report."];
 }

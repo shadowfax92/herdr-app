@@ -4067,7 +4067,7 @@ impl AppWindow {
                     // A control request needs a synchronous result. It cannot
                     // claim success while a person can still cancel the sheet.
                     if !person {
-                        return self.fail("Lavish reports are open. Release them or confirm in Herdr.");
+                        return self.fail("Lavish reports are open. Confirm in Herdr.");
                     }
                     lavish::confirm_exit(name, window, cx);
                     return;
