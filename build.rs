@@ -46,7 +46,6 @@ fn main() {
     #[cfg(target_os = "macos")]
     {
         println!("cargo:rerun-if-changed=src/window/lavish.m");
-        println!("cargo:rerun-if-changed=src/window/lavish_catalog.h");
         cc::Build::new().file("src/window/lavish.m").flag("-fobjc-arc").flag("-fblocks").compile("lavish");
         println!("cargo:rustc-link-lib=framework=WebKit");
     }

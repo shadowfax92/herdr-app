@@ -1138,18 +1138,7 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 
 - In the macOS fork, bind an unused shortcut to `mod.open:shipyard-lavish`
   for Shipyard's **Lavish reports** popup. It needs the status panel installed
-  by `crew mods sync`. Search across machines, projects, tasks, agents and
-  known page names. The list includes finished and dismissed tasks with
-  reports. Shipyard supplies its preferred report per task. Earlier reports
-  open here stay listed too. The newest review update comes first, with
-  undated reports last. A comment or HTML edit needn't change the order.
-  ↑/↓ highlight and Return opens. Use ⌃⌘↓ for the next older match, ⌃⌘↑
-  for the previous newer one (both wrap), ⌘L to search and ⌘W to dismiss.
-  The page keeps its own keys in an editor, selection or report frame.
-  Use **Return to #1** or **Return to #2** to reach drafts outside a filter.
-  A recent list can appear while the full list refreshes. Offline entries
-  need a new successful read to open a new document.
-  Embedded editing needs a
+  by `crew mods sync`. Pick a task in the popup. Embedded editing needs a
   compatible watcher and WebKit that can load a verified response (macOS 12+).
   Otherwise Herdr offers **Open … in browser** below the list before an editor
   opens. Herdr rechecks the report when you choose that action. Keep review

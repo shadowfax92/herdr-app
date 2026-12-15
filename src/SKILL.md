@@ -213,16 +213,7 @@ those files or the generated guide. The app rewrites them on start.
   `"focusable": true` in `mod.json` lets `pane.go` move onto a copy; it receives
   `"focus"` from `nextCommand()` and focuses its own keyboard handle.
 - In the macOS fork, open **Lavish reports** with `mod.open {name:"shipyard-lavish"}`.
-  It reads the installation selected by `crew mods sync`. The list shows
-  Shipyard's preferred reports plus retained pages, newest review update
-  first, including finished tasks. Search by task, machine, agent or page.
-  ↑/↓ highlight and Return opens. ⌃⌘↓ opens the next older match and ⌃⌘↑
-  the previous newer match, wrapping at either end. Use these in search or
-  at rest in the review. ⌘L focuses search. ⌘W dismisses without sending
-  or ending a review. Use **Return to** for either of the two retained
-  drafts even when filtered out. Opening a third needs an explicit release
-  or browser handoff. A cached list refreshes in the background.
-  Embedded editing needs
+  It reads the installation selected by `crew mods sync`. Embedded editing needs
   a compatible watcher and verified response loading in WebKit (macOS 12+).
   Otherwise choose **Open … in browser** for the selected task. Herdr rechecks
   the report before handoff and skips the embedded editor.

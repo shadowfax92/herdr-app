@@ -1,112 +1,74 @@
-// The popup owns the cursor and order. AppKit owns the verified documents,
-// private routes and unsent work, which outlive this disposable mod copy.
+// The fork supplies a disposable GPUI dialog. The retained web views live
+// outside it. These rows contain no review URLs or enrollment credentials.
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
 import * as host from "herdr";
-const { checking, props, closeOverlay, nextCommand, theme, window, settings } = host;
+const { checking, props, closeOverlay, nextCommand, theme, window } = host;
 
 const send = (verb, scope = "") => host.lavishRequest(verb, scope);
+const close = () => closeOverlay(props().overlay);
 const scopeOf = r => r?.lavish_scope;
 const machine = r => r.machine || "Laptop";
-const label = r => [r.id, machine(r), r.owner, r.page].filter(Boolean).join(" · ");
-const unavailable = r => r.lost || r.unverified || r.replaced || (r.offline && !r.slot);
-const HEIGHT = 61;
+const searchKey = r => [r.id, r.title, r.project, machine(r)].join(" ").toLowerCase();
+const byTime = r => Date.parse(r.lavish_updated_at) || 0;
+const groups = ["Waiting on me", "Working", "Active", "Later", "History", "Open here"];
+const historyGroup = groups.indexOf("History");
+const retainedGroup = groups.indexOf("Open here");
 
-function age(time) {
-  if (!Number.isFinite(time)) return "Unknown";
-  const min = Math.floor((Date.now() - time) / 60000);
+function section(r) {
+  if (r.group === "needs_you") return 0;
+  if (r.group === "snoozed") return 3;
+  if (r.group !== "active") return historyGroup;
+  return ["working", "starting"].includes(r.terminal_status) ? 1 : 2;
+}
+
+function age(value) {
+  const min = Math.floor((Date.now() - Date.parse(value)) / 60000);
+  if (!Number.isFinite(min)) return "";
   return min < 1 ? "now" : min < 60 ? min + "m" : min < 1440 ? Math.floor(min/60) + "h" : Math.floor(min/1440) + "d";
 }
 
-// One entry per laptop-issued scope, including earlier retained pages. Only
-// catalog and slot metadata changes rebuild the order. A redraw, arrow or
-// change of displayed document doesn't scan or sort the collection.
-class Reports {
-  constructor() {
-    this.query = "";
-    this.catalog = new Map();
-    this.held = [];
-    this.rebuild();
+function entries(rows, retained, query, onlyReports, history) {
+  const buckets = groups.map(() => []);
+  const seen = new Set();
+  for (const r of rows) {
+    if (!searchKey(r).includes(query) || (onlyReports && !scopeOf(r))) continue;
+    const index = section(r);
+    if (index === historyGroup && !history && !query) continue;
+    if (scopeOf(r) && seen.has(scopeOf(r))) continue;
+    buckets[index].push(r);
+    if (scopeOf(r)) seen.add(scopeOf(r));
   }
-
-  replace(rows) {
-    this.catalog = new Map(rows.filter(scopeOf).map(r => [scopeOf(r), r]));
-    this.rebuild();
-  }
-
-  retain(held) {
-    // Foundation does not promise stable JSON key order on a slot switch.
-    if (held.length === this.held.length && held.every((r, i) => {
-      const prior = this.held[i], keys = Object.keys(r);
-      return keys.length === Object.keys(prior).length && keys.every(k => prior[k] === r[k]);
-    })) return;
-    this.held = held;
-    this.rebuild();
-  }
-
-  rebuild() {
-    this.byScope = new Map(this.catalog);
-    // Bearings can move on to a new preferred page. Keep the exact older
-    // page searchable without allowing it to masquerade as a current row.
-    for (const r of this.held) {
-      const current = !r.replaced && this.catalog.get(scopeOf(r));
-      this.byScope.set(scopeOf(r), { ...r, ...current, earlier: !current });
-    }
-    this.all = Array.from(this.byScope.values(), r => {
-      const time = Date.parse(r.lavish_updated_at);
-      const search = [r.id, r.title, r.project, machine(r), r.agent, r.secondmate, r.owner, r.page]
-        .filter(Boolean).join(" ").toLowerCase();
-      return { ...r, search, time: Number.isFinite(time) ? time : -Infinity };
-    });
-    this.all.sort((a,b) => b.time - a.time || (scopeOf(a) < scopeOf(b) ? -1 : 1));
-    this.filter(this.query);
-  }
-
-  filter(query) {
-    this.query = query;
-    this.rows = query ? this.all.filter(r => r.search.includes(query)) : this.all;
-    this.positions = new Map();
-    this.eligible = [];
-    this.indices = new Map();
-    this.rows.forEach((r, i) => {
-      this.positions.set(scopeOf(r), i);
-      if (unavailable(r)) return;
-      this.indices.set(scopeOf(r), this.eligible.length);
-      this.eligible.push(scopeOf(r));
-    });
-  }
-
-  neighbor(anchor, step) {
-    const at = this.indices.get(anchor), n = this.eligible.length;
-    return this.eligible[at == null ? 0 : (at + step + n) % n];
-  }
+  // A new preferred report may replace a row while an older one still owns
+  // an unsent message. Always leave a route back to that exact document.
+  for (const r of retained) if (!seen.has(scopeOf(r))) buckets[retainedGroup].push(r);
+  return buckets.flatMap((list, i) => {
+    if (i === 0) list.sort((a,b) => Date.parse(a.waiting_since) - Date.parse(b.waiting_since));
+    else list.sort((a,b) => byTime(b) - byTime(a) || searchKey(a).localeCompare(searchKey(b)));
+    return list.length ? [{ heading: groups[i], count: list.length }, ...list] : [];
+  });
 }
 
 export default class Lavish extends View {
   init(_props, cx) {
-    this.reports = new Reports();
-    this.inputText = "";
-    this.searching = this.chooseOnLoad = true;
-    this.input = InputState.new({ placeholder: "Find task, agent, project or machine" });
+    this.rows = [];
+    this.retained = [];
+    this.query = "";
+    this.searching = true;
+    this.status = "Looking for reports…";
+    this.input = InputState.new({ placeholder: "Find task, project or machine" });
     this.handle = cx.focus_handle();
-    this.scroll = VirtualListScrollHandle.new();
+    this.scroll = ScrollHandle.new();
     this.input.on("change", (_e, cx) => {
-      // A space or case edit still takes ownership from a delayed open.
-      // Only the exact panel request may clear the input without cancelling.
-      const text = this.input.value();
-      if (text === this.inputText) return;
-      this.inputText = text;
-      this.cancel(true);
+      const next = this.input.value().trim().toLowerCase();
+      if (next === this.query) return;
+      this.query = next;
       this.headerAction = null;
-      this.reports.filter(text.trim().toLowerCase());
-      this.select(this.reports.eligible[0]);
-      this.chooseOnLoad = !this.highlight;
+      this.cancel();
+      this.chooseFirst();
       cx.notify();
     });
-    this.input.on("submit", (e, cx) => {
-      if (!e.shift && !e.secondary && !host.lavishComposing?.()) this.pick(this.highlight);
-      cx.notify();
-    });
+    this.input.on("submit", (_e, cx) => { this.open(this.highlight); cx.notify(); });
     if (checking()) return;
     this.input.focus();
     cx.spawn(async (cx) => {
@@ -116,194 +78,120 @@ export default class Lavish extends View {
         cx.notify();
       }
     });
-    // Requests travel through the window queue after the copy becomes
-    // addressable. The host joins an exact panel open, even if already done.
-    this.refresh("initial");
+    // Wait for this copy to become visible before the first native reply.
+    cx.timer.after(80, () => this.refresh());
+    // The mod runtime drops these timers with this overlay. A reply
+    // redraws the picker. Hidden copies and idle clocks need no frames.
     cx.timer.every(30000, () => {
       if (window()?.visible && Date.now() - this.started >= this.delay - 1000) this.refresh();
     });
   }
 
-  refresh(verb = "refresh") {
+  refresh() {
     this.started = Date.now();
     this.delay = 30000;
-    this.refreshing = true;
-    send(verb);
+    send("refresh");
   }
 
-  cancel(supersede = false) {
-    if (supersede || this.pending || this.external) send("cancel");
-    this.pending = this.external = this.status = null;
-    this.direct = false;
+  cancel() {
+    this.pending = this.external = null;
+    this.status = "";
+    send("cancel");
   }
 
-  reveal() {
-    const at = this.reports.positions.get(this.highlight);
-    if (at == null) return;
-    const y = this.scroll.offset().y;
-    if (at * HEIGHT < y || (at + 1) * HEIGHT > y + this.scroll.viewport_size().height)
-      this.scroll.scroll_to_item(at, "center");
-  }
-
-  select(scope) {
-    this.chooseOnLoad = false;
-    this.highlight = scope;
-    this.reveal();
-  }
-
-  // Never advance Return to a different report just because a refresh
-  // removed the selection. An exact panel target can precede its first row.
-  reconcile(previous) {
-    const index = this.reports;
-    if (this.direct && this.pending) return;
-    if (this.highlight && !index.indices.has(this.highlight)) {
-      this.cancel();
-      this.select(null);
-      this.status = "Report changed. Select it again.";
-    } else if (this.chooseOnLoad && this.updated && index.eligible.length) {
-      this.select(index.eligible[0]);
-    } else if (previous !== index.positions.get(this.highlight)) this.reveal();
+  list() { return entries(this.rows, this.retained, this.query, this.onlyReports, this.history); }
+  // "Open here" keeps the route to a draft even while filtering. Return
+  // must still obey the query, and never open an unrelated pinned row.
+  choices() { return this.list().filter(r => scopeOf(r) && searchKey(r).includes(this.query)); }
+  chooseFirst() {
+    const options = this.choices();
+    const first = options.find(r => r.group === "needs_you") ||
+      options.reduce((best, r) => !best || byTime(r) > byTime(best) ? r : best, null);
+    this.highlight = scopeOf(first);
   }
 
   receive(msg) {
-    // The same scope can be selected twice with another intent between
-    // them. Check at dequeue time, after any intervening local gesture.
-    // Retained metadata still describes real views even if focus moved on.
-    const current = msg.intent == null || host.lavishCurrent?.(msg.intent, msg.input || 0) !== false;
-    if (!current && !msg.retained) return;
-    if (msg.dismiss) return this.dismiss();
-    if (msg.escape) return this.escape();
-    if (msg.direction) return this.navigate(msg.direction === "next" ? 1 : -1, msg);
-    if (msg.cancelled) {
-      this.pending = this.external = this.status = null;
-      this.direct = false;
-    }
+    if (msg.dismiss) return close();
+    if (msg.cancelled) this.pending = this.external = this.status = null;
     if (msg.opening) {
-      this.headerAction = this.external = this.status = null;
-      this.direct = true;
-      this.pending = msg.opening;
-      if (!this.reports.indices.has(msg.opening)) {
-        this.reports.filter("");
-        this.inputText = "";
-        this.input.set_value("");
-      }
-      this.select(msg.opening);
+      this.external = this.headerAction = null;
+      this.pending = this.highlight = msg.opening;
+      this.status = "Opening…";
     }
+    if (msg.escape) return this.escape();
     if (msg.search) {
       this.headerAction = null;
       this.searching = true;
-      // The host already cancelled the switch. Echoing a cancellation here
-      // would race the following capacity or browser offer on the same queue.
-      this.pending = this.external = this.status = null;
-      this.direct = false;
+      this.cancel();
       this.input.focus();
       this.input.set_selected_range({ start: 0, end: this.input.value().length });
     }
     if (msg.error || msg.browser || msg.full || msg.fallback) {
-      if (msg.scope && this.pending && this.pending !== msg.scope) return;
+      // A browser offer belongs to the requested row. The header can
+      // still belong to an entirely different retained document.
       this.external = msg.fallback || msg.full;
       this.pending = this.headerAction = null;
-      this.direct = false;
-      if (msg.invalid) this.select(null);
       this.status = msg.error || (msg.fallback ? "Open this report in the browser." :
-        msg.full ? "Two reports open. Release one or use the browser." : "Unsent work stays here.");
+        msg.full ? "Two reviews open. Release one or use the browser." : "Unsent work stays here.");
     }
-    const previous = this.reports.positions.get(this.highlight);
     if (msg.retained) {
+      this.retained = msg.retained;
       this.visible = msg.visible;
       this.compact = msg.compact;
-      if (current) this.searching = msg.searching;
-      this.reports.retain(msg.retained);
-      if (current && (msg.restored || (this.visible && this.pending === this.visible && msg.activated))) {
-        this.pending = this.external = this.status = null;
-        this.direct = false;
-        if (this.reports.indices.has(this.visible)) this.select(this.visible);
+      this.searching = msg.searching;
+      if (this.pending && this.visible === this.pending && !this.searching) {
+        this.pending = this.external = null;
+        this.status = "";
+        this.query = "";
+        this.input.set_value("");
+        this.highlight = this.visible;
       }
     }
-    if (msg.rows) {
-      this.reports.replace(msg.rows);
-      this.updated = msg.observed ?? Date.now();
-      this.stale = msg.stale;
-      this.offline = msg.machines.filter(m => m.error).map(m => m.name).join(", ");
+    if (!msg.rows) return;
+    const first = !this.updated;
+    this.updated = Date.now();
+    if (this.updated - this.started > 1000) this.delay = 60000;
+    const offline = new Set(msg.machines.filter(m => m.error).map(m => m.name));
+    const missing = this.rows.filter(r => offline.has(r.machine)).map(r => ({ ...r, offline: true }));
+    this.rows = msg.rows.concat(missing);
+    this.offline = Array.from(offline).join(", ");
+    if (this.external && !this.rows.some(r => !r.offline && scopeOf(r) === this.external)) {
+      this.external = this.headerAction = null;
+      this.status = "Report changed. Select it again.";
     }
-    if (msg.rows || msg.catalogError) {
-      this.refreshing = !!msg.refreshing;
-      this.failure = msg.catalogError;
-      if (msg.reset) {
-        this.reports.replace([]);
-        this.updated = this.offline = null;
-      }
-      if (Date.now() - this.started > 1000) this.delay = 60000;
+    if (first && !this.pending && !this.external) this.status = "";
+    if (first && !this.highlight) this.chooseFirst();
+    else if (this.highlight && !this.choices().some(r => scopeOf(r) === this.highlight)) {
+      this.highlight = null;
+      this.status = "Report changed. Select it again.";
     }
-    if (msg.rows || msg.retained || msg.reset) this.reconcile(previous);
   }
 
-  pick(scope) {
-    // A click carries the key drawn in an earlier frame. Recheck membership
-    // here, and let the native side verify the current route before opening.
-    if (this.reports.indices.has(scope)) this.open(scope);
-  }
-
-  open(scope, verb = "open") {
-    if (!scope || (this.pending === scope && verb === "open")) return;
-    this.headerAction = this.external = this.status = null;
-    this.direct = false;
-    this.pending = scope;
-    if (this.reports.indices.has(scope)) this.select(scope);
-    send(verb, scope);
-  }
-
-  navigate(step, msg = {}) {
-    const anchor = msg.anchor || this.pending || this.external || (msg.web ? this.visible : this.highlight);
-    const scope = this.reports.neighbor(anchor, step);
-    if (scope) this.pick(scope);
-  }
-
-  dismiss() {
-    this.cancel();
-    closeOverlay(props().overlay);
+  open(scope) {
+    if (!scope || this.pending === scope) return;
+    this.headerAction = null;
+    this.external = null;
+    this.highlight = this.pending = scope;
+    this.status = "Opening…";
+    send("open", scope);
   }
 
   escape() {
     if (this.external || this.pending) this.cancel();
     else if (this.input.value()) this.input.set_value("");
-    else if (this.compact && this.searching && this.visible) this.open(this.visible, "return");
-    else this.dismiss();
-  }
-
-  // Use the same actions and order for Tab and clicks. Slot buttons stay
-  // outside the filtered list so even a nonmatching draft is recoverable.
-  actions() {
-    const buttons = new Map([["focus", () => send("search")]]);
-    if (this.reports.eligible.length) {
-      buttons.set("previous", () => this.navigate(-1));
-      buttons.set("next", () => this.navigate(1));
-    }
-    const review = this.reports.byScope.get(this.visible);
-    if (review && !review.replaced) buttons.set("browser", () => this.open(this.visible, "browser"));
-    buttons.set("close", () => this.dismiss());
-    if (this.reports.query) buttons.set("clear", () => this.input.set_value(""));
-    if (this.external) {
-      buttons.set("cancel", () => this.cancel());
-      buttons.set("external", () => this.open(this.external, "browser"));
-    }
-    for (const r of this.reports.held) {
-      if (!r.lost && !r.unverified) buttons.set("return-" + r.slot, () => this.open(scopeOf(r), "return"));
-      buttons.set("release-" + r.slot, () => { this.cancel(); send("release", scopeOf(r)); });
-    }
-    buttons.set("refresh", () => this.refresh());
-    return buttons;
+    else if (this.compact && this.searching && this.visible) this.open(this.visible);
+    else close();
   }
 
   key(e, cx) {
-    const m = e.modifiers;
-    if (m.platform || m.control || m.alt || (m.shift && e.key !== "tab") || host.lavishComposing?.()) return;
     if (e.key === "tab") {
+      // Keep keyboard traversal within the popup. The web document owns
+      // Tab after entry. Its return path is Shift-Tab at rest or Cmd-L.
       if (this.pending) this.cancel();
-      const cycle = ["search", ...this.actions().keys()];
+      const cycle = ["search", ...(this.external ? ["external"] : this.visible ? ["browser"] : []), "close"];
       const at = cycle.indexOf(this.headerAction || "search");
-      const next = at + (m.shift ? -1 : 1);
-      if (next === cycle.length && this.visible && !this.external) this.open(this.visible, "return");
+      const next = at + (e.modifiers.shift ? -1 : 1);
+      if (next === cycle.length && this.visible && !this.external) this.open(this.visible);
       else {
         const item = cycle[(next + cycle.length) % cycle.length];
         this.headerAction = item === "search" ? null : item;
@@ -311,116 +199,99 @@ export default class Lavish extends View {
         else this.input.focus();
       }
     } else if (this.headerAction && (e.key === "enter" || e.key === "space")) {
-      if (!e.is_held) this.actions().get(this.headerAction)?.();
+      if (this.headerAction === "close") close();
+      else if (this.headerAction === "external") send("browser", this.external);
+      else send("browser", this.visible);
     } else if (e.key === "escape") this.escape();
     else if (e.key === "up" || e.key === "down") {
       this.cancel();
-      if (this.reports.eligible.length) this.select(this.reports.neighbor(this.highlight, e.key === "up" ? -1 : 1));
+      const ids = this.choices().map(scopeOf);
+      const at = ids.indexOf(this.highlight);
+      if (ids.length) this.highlight = ids[at < 0 ? 0 : (at + (e.key === "up" ? -1 : 1) + ids.length) % ids.length];
+      if (ids.length) this.scroll.scroll_to_item(this.list().findIndex(r => scopeOf(r) === this.highlight));
     } else return;
     cx.stop_propagation();
     cx.notify();
   }
 
-  row(r, t) {
-    const scope = scopeOf(r), shown = this.visible === scope;
-    const state = r.replaced ? "Re-enrolled" : r.lost ? "Exited" : r.unverified ? "Verifying" :
-      r.offline ? "Offline" : r.ended ? "Ended" : r.agent || r.secondmate;
-    const detail = [machine(r), state, r.slot && (shown ? "Viewing #" : "Open #") + r.slot].filter(Boolean).join(" · ");
-    const title = [r.page, r.owner, r.title].filter(Boolean).join(" · ") || r.id;
-    return v_flex().h(HEIGHT).w_full().flex_none().justify_center().rounded(7).px(9).gap(4)
-      .border_1().border_color(this.highlight === scope ? t.accent : t.popover)
+  row(r, index, t) {
+    if (r.heading) return h_flex().flex_none().h(32).px(10).gap(6).items_center().text_size(12)
+      .text_color(r.heading === groups[0] ? t.ansi3 : t.muted).child(r.heading).child(String(r.count));
+    const scope = scopeOf(r);
+    const shown = !!scope && this.visible === scope;
+    const open = scope && this.retained.find(a => scopeOf(a) === scope);
+    const label = !scope ? "No report yet" : open ? (shown ? "Viewing #" : "Open #") + open.slot : "";
+    const waiting = r.waiting_for && [r.wait_mark, ({answer:"Question",merge:"Merge"})[r.waiting_for] || "Sign-off"].filter(Boolean).join(" ");
+    const status = open?.replaced ? "Re-enrolled" : r.offline ? "Offline" : open?.ended ? "Ended" :
+      r.waking ? "Waking" : waiting || r.terminal_status || r.state;
+    return v_flex().id("report-" + index).h(61).flex_none().justify_center().rounded(7).px(9).gap(4)
+      .border_1().border_color(scope && this.highlight === scope ? t.accent : t.popover)
       .when(shown, el => el.bg(t.selected))
-      .role("button").accessibility_label([r.id, detail, title, age(r.time)].join(" · "))
-      .when(!unavailable(r), el => el.cursor_pointer().hover(s => s.bg(t.hover)))
+      .when(!!scope, el => el.role("button").accessibility_label("Open " + r.id + " on " + machine(r))
+        .cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e,cx) => { this.open(scope); cx.notify(); }))
       .child(h_flex().gap(7).items_center().text_size(11.5).text_color(t.muted)
-        .child(div().flex_none().font_semibold().text_color(t.foreground).child(r.id))
-        .child(div().flex_1().min_w(0).truncate().child(detail))
-        .child(div().flex_none().child(age(r.time))))
-      .child(div().w_full().truncate().text_size(14).child(title));
-  }
-
-  list(t) {
-    const rows = this.reports.rows;
-    const empty = this.failure ? "Reports unavailable" : !this.updated ? "Looking for reports…" :
-      this.reports.query ? "No matches" : this.offline ? "No available reports" : "No reports yet";
-    return v_flex().flex_1().min_h(0).w_full().relative().overflow_hidden().id("report-viewport")
-      .on_size_change(({height}, cx) => {
-        this.height = height / settings().zoom;
-        this.reveal();
-        cx.notify();
-      })
-      .when(!rows.length, el => el.child(div().p(12).text_color(t.muted).child(empty)))
-      .when(!!rows.length && this.height > 0, el => el
-        .child(v_virtual_list("reports", rows.length, HEIGHT, i => scopeOf(rows[i]),
-          range => rows.slice(range.start, range.end).map(r => this.row(r, t)))
-          .w_full().h(this.height).track_scroll(this.scroll)
-          .on_item_click((scope, cx) => { this.pick(scope); cx.notify(); }))
-        .child(Scrollbar.vertical("reports").absolute().inset_0()));
+        .child(div().w(73).flex_none().truncate().font_semibold().text_color(t.foreground).child(r.id))
+        .child(div().flex_1().min_w(0).truncate().child(machine(r) + " · " + status))
+        .child(div().flex_none().child(label || age(r.waiting_since || r.lavish_updated_at))))
+      .child(div().w_full().truncate().text_size(14).child(r.slot ? r.owner + " · " + r.page : r.title || r.id));
   }
 
   render() {
-    const t = theme(), index = this.reports, buttons = this.actions();
-    const review = index.byScope.get(this.visible);
-    const rail = !this.compact || this.searching || !review;
-    const action = (id, text, name = text) => div().id(id).h(26).px(6).rounded(5).flex_none()
-      .flex().items_center().role("button").accessibility_label(name)
+    const t = theme();
+    const review = this.retained.find(r => scopeOf(r) === this.visible);
+    const list = this.list();
+    const action = (id, text, perform) => div().id(id).h(26).px(7).rounded(5).flex_none()
+      .flex().items_center().role("button").accessibility_label(text).cursor_pointer()
       .when(this.headerAction === id, el => el.bg(t.selected).border_1().border_color(t.accent))
-      .when(!buttons.has(id), el => el.text_color(t.muted))
-      .when(buttons.has(id), el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e,cx) => {
-        this.headerAction = null;
-        this.actions().get(id)?.();
-        cx.notify();
-      })).child(text);
-    const pending = index.byScope.get(this.pending), offer = index.byScope.get(this.external);
-    const hint = this.pending ? "Opening " + (pending?.id || "report") + "…" :
-      offer ? this.status + " " + label(offer) : this.status;
-    const stale = this.failure || this.stale;
-    const freshness = [this.updated && (stale ? "Last known · " : "Updated ") + age(this.updated),
-      this.refreshing && "Refreshing…", this.offline && "Offline · " + this.offline].filter(Boolean).join(" · ");
-    const state = review?.lost ? "Process exited" : review?.replaced ? "Installation or machine changed" :
-      review?.unverified ? "Verifying…" : review?.changed ? "Review changed · Use browser" :
-      review?.offline ? "Offline" : review?.ended ? "Ended · read only" : review?.earlier ? "Earlier report" :
-      review?.waiting_for && review.active_step && !review.owner?.endsWith("/" + review.active_step) ?
-        "Waiting for " + review.active_step + " · view its pane" : "";
-    const title = review ? ["#" + review.slot, label(review), state].filter(Boolean).join(" · ") : "Choose a report";
-    const small = this.width < 690;
-    const direction = (step, name) => {
-      const scope = index.neighbor(this.pending || this.external || this.highlight, step);
-      return scope ? name + " · " + label(index.byScope.get(scope)) : name;
-    };
-    const column = v_flex().w(this.compact ? 520 : 310).max_w_full().h_full().flex_none().px(10).gap(5).bg(t.popover)
-      .child(h_flex().items_center().flex_none().pt(7)
-        .child(div().flex_1().pl(6).font_semibold().text_size(16).child("Reports · " + index.rows.length))
-        .when(!!index.query, el => el.child(action("clear", "Clear search"))))
+      .hover(s => s.bg(t.hover)).on_click((_e,cx) => { this.headerAction = null; perform(); cx.notify(); }).child(text);
+    const pending = this.rows.find(r => scopeOf(r) && scopeOf(r) === this.pending);
+    const hint = pending ? "Opening " + pending.id + "…" : this.status || (this.offline ? "Offline · " + this.offline :
+      this.updated && Date.now()-this.updated > 120000 ? "Last known reports" : "↑ ↓  Choose     Return  Open     Esc  Back");
+    const external = this.rows.find(r => this.external && scopeOf(r) === this.external);
+    const rail = !this.compact || this.searching || !review;
+    const current = review && this.rows.find(r => scopeOf(r) === this.visible);
+    const mismatch = current?.waiting_for && current.active_step && !review.owner.endsWith("/" + current.active_step);
+    const state = review?.lost ? "Process exited" : review?.replaced ? "Machine re-enrolled" :
+      review?.changed ? "Review changed · Use browser" :
+      current?.offline ? "Offline" : review?.ended ? "Ended · read only" : !current ? "Earlier report" :
+      mismatch ? "Waiting for " + current.active_step + " · view its pane" : "";
+    const title = review ? ["#" + review.slot, review.id, machine(review), review.owner, state, review.page].filter(Boolean).join("   ·   ") : "Choose a report";
+    const column = v_flex().w(this.compact ? 520 : 310).max_w_full().h_full().flex_none().px(10).gap(6).bg(t.popover)
+      .child(h_flex().items_center().pt(10).child(div().flex_1().pl(8).font_semibold().text_size(17).child("Reports"))
+        .child(action("filter", this.onlyReports ? "Reports only" : "All tasks", () => {
+          this.cancel(); this.onlyReports = !this.onlyReports; this.chooseFirst();
+        })))
       .child(h_flex().h(36).items_center().flex_none().px(10).border_1().rounded(7).bg(t.background).border_color(t.accent)
         .on_mouse_down("left", (_e, cx) => { this.headerAction = null; this.cancel(); cx.notify(); })
         .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(t.foreground)))
-      .child(this.list(t))
-      .when(!!hint, el => el.child(div().flex_none().px(6).text_size(12).child(hint)))
-      .when(!!offer, el => el.child(h_flex().flex_none().gap(3)
-        .child(action("cancel", "Cancel"))
-        .child(action("external", "Open " + offer.id + " in browser ↗", "Open " + label(offer) + " in browser"))))
-      .children(index.held.map(r => h_flex().items_center().flex_none().gap(2)
-        .child(action("return-" + r.slot, "Return to #" + r.slot, "Return to " + label(r)))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(r.id))
-        .child(action("release-" + r.slot, "Release", "Release " + label(r)))))
-      .when(!!this.failure, el => el.child(div().px(6).flex_none().child(this.failure)))
-      .child(h_flex().items_center().flex_none()
-        .child(div().flex_1().min_w(0).truncate().pl(6).text_size(11.5).text_color(t.muted).child(freshness))
-        .child(action("refresh", this.failure ? "Retry" : "Refresh")))
-      .child(div().flex_none().px(6).pb(8).text_size(11.5).text_color(t.muted).child("↑ ↓  Choose     Return  Open     Esc  Back"));
+      .child(v_flex().flex_1().min_h(0).id("report-list").overflow_y_scroll().track_scroll(this.scroll)
+        .children(list.map((r,i) => this.row(r,i,t)))
+        .when(!list.length && !this.query, el => el.child(div().p(12).text_color(t.muted)
+          .child(this.updated ? "Reports appear here when a crewmate opens a page." : this.status))))
+      .when(!!this.query && !list.some(r => !r.heading && searchKey(r).includes(this.query)),
+        el => el.child(action("clear", "No matches · Clear search", () => this.input.set_value(""))))
+      .when(!!external, el => el.child(h_flex().gap(4)
+        .child(action("cancel", "Cancel", () => this.cancel()))
+        .child(action("external", "Open " + external.id + " in browser ↗", () => send("browser", scopeOf(external))))))
+      .when(!!this.retained.length, el => el.child(h_flex().gap(3).children(this.retained.map(r =>
+        action("release-" + r.slot, "Release #" + r.slot, () => send("release", scopeOf(r)))
+          .accessibility_label("Release " + r.id + " · " + r.owner + " · " + r.page)))))
+      .child(h_flex().items_center().justify_between()
+        .child(action("history", this.history ? "Hide history" : "Show history", () => { this.cancel(); this.history = !this.history; this.chooseFirst(); }))
+        .child(action("refresh", "Refresh", () => this.refresh())))
+      .child(div().flex_none().px(7).pb(10).text_size(11.5).text_color(t.muted).child(hint));
     return v_flex().id("lavish-dialog").track_focus(this.handle).size_full().bg(t.background)
-      .on_size_change(({width}, cx) => { this.width = width / settings().zoom; cx.notify(); })
       .text_size(12.5).text_color(t.foreground).on_key_down((e,cx) => this.key(e,cx))
-      .child(h_flex().h(34).px(6).gap(3).items_center().flex_none().bg(t.raised)
-        .child(action("focus", small ? "⌘L" : "Reports ⌘L", "Search reports ⌘L"))
-        .child(div().flex_1().min_w(0).truncate().child(!rail && hint ? title + " · " + hint : title))
-        .child(action("previous", small ? "⌃⌘↑" : "Previous ⌃⌘↑", direction(-1, "Previous newer report ⌃⌘↑")))
-        .child(action("next", small ? "⌃⌘↓" : "Next ⌃⌘↓", direction(1, "Next older report ⌃⌘↓")))
-        .when(buttons.has("browser"), el => el.child(action("browser", small ? "↗" : "Open in browser ↗", "Open " + label(review) + " in browser")))
-        .child(action("close", small ? "× ⌘W" : "Dismiss ⌘W", "Dismiss Lavish ⌘W")))
+      .child(h_flex().h(34).px(7).gap(8).items_center().flex_none().bg(t.raised)
+        .child(action("focus", this.compact ? "Reports ⌘L" : "Lavish  ⌘L", () => send("search")))
+        .child(div().flex_1().min_w(0).truncate().child(title))
+        .when(!rail && !!this.status, el => el.child(div().truncate().child(this.status)))
+        .when(!!review, el => el.child(action("browser", "Open in browser ↗", () => {
+          this.status = "Unsent work stays in Herdr."; send("browser", this.visible);
+        })))
+        .child(action("close", "×", close).text_size(17).accessibility_label("Dismiss Lavish")))
       .child(h_flex().flex_1().min_h(0).when(rail, el => el.child(column))
         .child(v_flex().flex_1().min_w(0).items_center().justify_center().text_color(t.muted)
-          .child(div().p(12).child(review?.lost ? "Review interrupted. Release before reloading." : "Select a report to read it."))));
+          .child(div().p(12).child(review?.lost ? "Review interrupted. Release before reloading." : "Select a task to read its report."))));
   }
 }

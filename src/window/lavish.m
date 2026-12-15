@@ -48,7 +48,7 @@ static BOOL matches(NSString *s, NSString *pattern) {
 // Only injected code in WebKit's isolated world can post these messages.
 // The page has neither a native API nor a way to mark a synthetic click trusted.
 @interface SYInteraction : NSObject <WKScriptMessageHandler>
-@property(nonatomic, copy) void (^key)(WKScriptMessage *);
+@property(nonatomic, copy) void (^exit)(WKWebView *, BOOL);
 @property(nonatomic, copy) void (^link)(WKScriptMessage *);
 @property(nonatomic) uint64_t fileRevision;
 @end
@@ -64,10 +64,8 @@ static BOOL matches(NSString *s, NSString *pattern) {
     if (!web.window.isKeyWindow || web.window.attachedSheet || web.isHiddenOrHasHiddenAncestor) return;
     if ([message.name isEqual:@"link"]) {
         if (self.link) self.link(message);
-    } else if (message.frameInfo.mainFrame && self.key && [message.name isEqual:@"leave"] &&
-               [message.body isKindOfClass:NSDictionary.class] && positiveInteger(message.body[@"input"]) &&
-               [@[@"escape", @"focus", @"previous", @"next"] containsObject:message.body[@"action"]]) {
-        self.key(message);
+    } else if (message.frameInfo.mainFrame && self.exit) {
+        self.exit(web, [message.body isEqual:@"escape"]);
     }
 }
 @end
@@ -78,31 +76,21 @@ static BOOL matches(NSString *s, NSString *pattern) {
 typedef void (*SYNotify)(uint64_t, const char *);
 typedef void (*SYDetach)(void *);
 
-@class SYReview, SYCatalog;
+@class SYReview;
 @interface SYHost : NSObject
 @property(nonatomic, weak) NSView *parent;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, SYReview *> *pool;
-@property(nonatomic, strong) SYCatalog *catalog;
-@property(nonatomic, copy) NSString *catalogError;
-@property(nonatomic, strong) SYReview *provisional;
-@property(nonatomic, copy) NSString *anchor, *queued, *waiting, *webAction;
-@property(nonatomic, copy) NSDictionary *expectedRoute;
-@property(nonatomic) BOOL composing, trailing, subscribed, activated, restored, installationChanged;
+@property(nonatomic, strong) NSDictionary *catalog;
 @property(nonatomic, copy) NSString *home, *installPath, *visible, *target;
-@property(nonatomic, strong) NSDictionary *installation;
+@property(nonatomic, strong) NSDictionary *installation, *bindings;
 @property(nonatomic, strong) WKWebsiteDataStore *store;
 @property(nonatomic, copy) NSString *previous;
 @property(nonatomic, copy) void (^desired)(void);
 @property(nonatomic) BOOL fresh;
-@property(nonatomic, strong) id resignObserver;
 @property(nonatomic) uint64_t copyID, revision, snapshot, presentation;
-// intent spans both GPUI queues. input identifies a single AppKit event
-// while its trusted WebKit decision is in flight, even for identical keys.
-@property(nonatomic) uint64_t intent, input, keyPresentation;
 @property(nonatomic) SYNotify notify;
 @property(nonatomic) SYDetach detach;
 @property(nonatomic, strong) id keyMonitor;
-@property(nonatomic, strong) NSHashTable<NSEvent *> *webEvents;
 @property(nonatomic) BOOL compact, searching, covered, reading;
 @property(nonatomic) BOOL focusRequested;
 // A redraw during verification may temporarily detach the keyboard owner.
@@ -136,9 +124,7 @@ typedef void (*SYDetach)(void *);
 @property(nonatomic, strong) WKNavigation *navigation;
 @property(nonatomic) uint64_t presentation, fileRevision;
 @property(nonatomic) BOOL unverified;
-@property(nonatomic) BOOL crashed, sessionStarted, reloadBlocked, cancelled;
-@property(nonatomic, strong) dispatch_group_t compilation;
-@property(nonatomic, strong) WKContentRuleList *rules;
+@property(nonatomic) BOOL crashed, sessionStarted, reloadBlocked;
 @end
 
 @implementation SYReview
@@ -289,11 +275,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
     }];
 }
 
-// Compile only the selected scope while its health and state checks run.
-// A cancelled selection still removes its temporary rule identifier.
-- (void)prepareRules {
-    self.compilation = dispatch_group_create();
-    dispatch_group_enter(self.compilation);
+- (void)loadWithStore:(WKWebsiteDataStore *)store then:(SYResult)done {
     // Navigation delegates alone miss scripts, images and fetches. Permit
     // only this scoped review, its own injected bundles and local blob data.
     NSString *allowed = [NSString stringWithFormat:@"^http://127[.]0[.]0[.]1:%@/", [NSURL URLWithString:self.origin].port];
@@ -311,21 +293,11 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
     NSString *identifier = [@"shipyard-loopback-" stringByAppendingString:NSUUID.UUID.UUIDString];
     [WKContentRuleListStore.defaultStore compileContentRuleListForIdentifier:identifier encodedContentRuleList:encoded
         completionHandler:^(WKContentRuleList *list, NSError *error) {
-        if (!error) self.rules = list;
-        [WKContentRuleListStore.defaultStore removeContentRuleListForIdentifier:identifier completionHandler:^(NSError *ignored) { (void)ignored; }];
-        dispatch_group_leave(self.compilation);
-    }];
-}
-
-- (void)loadWithStore:(WKWebsiteDataStore *)store then:(SYResult)done {
-    if (!self.compilation) [self prepareRules];
-    dispatch_group_notify(self.compilation, dispatch_get_main_queue(), ^{
-        if (self.cancelled) return;
-        if (!self.rules) { done(@"Web content isolation unavailable."); return; }
+        if (error || !list) { done(@"Web content isolation unavailable."); return; }
         WKWebViewConfiguration *config = [WKWebViewConfiguration new];
         config.websiteDataStore = store;
-        [config.userContentController addContentRuleList:self.rules];
-        self.rules = nil;
+        [config.userContentController addContentRuleList:list];
+        [WKContentRuleListStore.defaultStore removeContentRuleListForIdentifier:identifier completionHandler:^(NSError *ignored) { (void)ignored; }];
         if (@available(macOS 11.0, *)) {
             WKContentWorld *world = WKContentWorld.defaultClientWorld;
             self.interaction = [SYInteraction new];
@@ -345,28 +317,6 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
                  "},true)";
             [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:links
                 injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:world]];
-            // WebKit can accept several native key events before dispatching
-            // the first DOM event. Pair them in order at capture time, even
-            // when a page listener later stops propagation. A swallowed key
-            // must not leave a ticket in this document indefinitely.
-            NSString *keys =
-                @"(()=>{const pending=[],events=new WeakMap();"
-                 "globalThis.lavishArm=(action,input)=>{"
-                 "if(document.activeElement!==document.body&&document.activeElement!==document.getElementById('keySink'))return;"
-                 "const ticket={action,input};pending.push(ticket);"
-                 "setTimeout(()=>{const i=pending.indexOf(ticket);if(i>=0)pending.splice(i,1)},2000)};"
-                 "globalThis.lavishKey=e=>events.get(e);"
-                 "window.addEventListener('keydown',e=>{"
-                 "if(!e.isTrusted||e.repeat||e.altKey)return;"
-                 "let action;"
-                 "if(e.ctrlKey&&e.metaKey&&!e.shiftKey){"
-                 "if(e.key==='ArrowDown')action='next';if(e.key==='ArrowUp')action='previous';"
-                 "}else if(!e.ctrlKey&&!e.metaKey){"
-                 "if(e.key==='Escape'&&!e.shiftKey)action='escape';if(e.key==='Tab'&&e.shiftKey)action='focus'}"
-                 "const i=pending.findIndex(t=>t.action===action);"
-                 "if(i>=0)events.set(e,pending.splice(i,1)[0])},true)})()";
-            [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:keys
-                injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:world]];
             // Register after Lavish's own listeners. An editor, selection,
             // sheet, IME or report frame gets first use of Escape.
             NSString *script =
@@ -374,15 +324,12 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
                  "if((e.clipboardData||e.dataTransfer||e.target).files?.length)"
                  "window.webkit.messageHandlers.leave.postMessage('file')},true);"
                  "window.addEventListener('keydown',e=>{"
-                 "const ticket=globalThis.lavishKey(e);"
-                 "if(!ticket||!ticket.input||e.isComposing||e.keyCode===229||e.defaultPrevented)return;"
-                 "if(e.target!==document.body&&e.target!==document.getElementById('keySink'))return;"
-                 "if(e.target.isContentEditable||!getSelection().isCollapsed||e.altKey)return;"
-                 "const badge=document.getElementById('modeBadge');"
-                 "if((badge&&badge.textContent!=='NORMAL')||document.querySelector('dialog[open],"
-                 "[role=dialog]:not([hidden]),#menuPanel:not([hidden]),.modal-backdrop:not([hidden])'))return;"
-                 "for(const chip of document.querySelectorAll('.img-chip:not(.is-error)'))if(!chip.querySelector('img'))return;"
-                 "e.preventDefault();window.webkit.messageHandlers.leave.postMessage(ticket)})";
+                 "if(!e.isTrusted||e.isComposing||e.keyCode===229||e.defaultPrevented)return;"
+                 "const idle=e.target===document.body||e.target.id==='keySink';"
+                 "if(e.key==='Escape'&&idle&&!document.querySelector('dialog[open],.modal-backdrop:not([hidden])'))"
+                 "{e.preventDefault();window.webkit.messageHandlers.leave.postMessage('escape')}"
+                 "else if(e.key==='Tab'&&e.shiftKey&&idle)"
+                 "{e.preventDefault();window.webkit.messageHandlers.leave.postMessage('focus')}})";
             [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:script
                 injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES inContentWorld:world]];
         }
@@ -391,7 +338,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
         self.web.UIDelegate = self;
         self.ready = done;
         self.navigation = [self.web loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:self.session]]];
-    });
+    }];
 }
 
 - (void)markChanged {
@@ -612,203 +559,77 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
 @end
 
 
-#import "lavish_catalog.h"
-
 @implementation SYHost
 - (instancetype)init {
     if (!(self = [super init])) return nil;
     _pool = [NSMutableDictionary new];
-    _webEvents = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    // Only capture commands in the visible popup's own window. Never post or
+    // replay a key. Let WebKit and IME composition consume normal input first.
+    __weak SYHost *weak = self;
+    _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+        SYHost *host = weak;
+        if (!host.copyID || host.covered || !e.window || e.window != host.parent.window || e.window.attachedSheet) return e;
+        id responder = e.window.firstResponder;
+        // Editing the previous page while a slower one loads supersedes
+        // that switch. The completion must not take focus from the editor.
+        if (host.target && host.visible) {
+            WKWebView *web = host.pool[host.visible].web;
+            NSView *target = e.type == NSEventTypeLeftMouseDown ?
+                [e.window.contentView hitTest:e.locationInWindow] : responder;
+            if ([target isKindOfClass:NSView.class] && [target isDescendantOf:web]) {
+                [host cancelPending];
+            }
+        }
+        if (e.type != NSEventTypeKeyDown) return e;
+        if ([responder respondsToSelector:@selector(hasMarkedText)] && [responder hasMarkedText]) return e;
+        NSUInteger flags = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift);
+        if (flags == NSEventModifierFlagCommand && [e.charactersIgnoringModifiers isEqual:@"l"]) {
+            [host search]; return nil;
+        }
+        if (flags == NSEventModifierFlagCommand && [e.charactersIgnoringModifiers isEqual:@"w"]) {
+            [host emit:@{@"dismiss":@YES}]; return nil;
+        }
+        return e;
+    }];
     return self;
 }
-
-// Priming may read a catalog without ever opening the popup. Only a real
-// mount installs the local monitor and observes loss of keyboard ownership.
-- (void)monitorWindow {
-    if (self.keyMonitor) return;
-    __weak SYHost *weak = self;
-    self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskLeftMouseDown
-        handler:^NSEvent *(NSEvent *e) { return [weak handleEvent:e] ? nil : e; }];
-    self.resignObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification
-        object:nil queue:nil usingBlock:^(NSNotification *note) {
-        SYHost *host = weak;
-        if (note.object != host.parent.window) return;
-        host.presentation++;
-        [host cancelPending];
-    }];
-}
-
-- (BOOL)handleEvent:(NSEvent *)e {
-    if (!self.copyID) return NO;
-    // WebKit resends unhandled keys to AppKit. That is still the same
-    // keystroke, even if newer input arrived while the page decided.
-    // Keep only weak identities, never an editor's keystrokes.
-    if ([self.webEvents containsObject:e]) return NO;
-    BOOL active = !self.covered && e.window.isKeyWindow && e.window == self.parent.window && !e.window.attachedSheet;
-    id responder = active ? e.window.firstResponder : nil;
-    WKWebView *web = active ? self.activeReview.web : nil;
-    BOOL key = e.type == NSEventTypeKeyDown;
-    NSView *target = responder;
-    if (active && !key) target = [e.window.contentView hitTest:e.locationInWindow];
-    BOOL inWeb = web && [target isKindOfClass:NSView.class] && [target isDescendantOf:web];
-    if (key && inWeb) [self.webEvents addObject:e];
-    BOOL pickerKey = active && key && responder == self.parent;
-    NSUInteger flags = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
-        NSEventModifierFlagControl | NSEventModifierFlagShift);
-    BOOL chord = key && flags == (NSEventModifierFlagControl | NSEventModifierFlagCommand) &&
-        (e.keyCode == 125 || e.keyCode == 126);
-    BOOL marked = (pickerKey || inWeb) && [responder respondsToSelector:@selector(hasMarkedText)] &&
-        [responder hasMarkedText];
-    // A held picker shortcut is one gesture. Swallow its repeats before
-    // advancing input so the original direction can still reach the picker.
-    BOOL repeatedDirection = chord && e.isARepeat && !marked;
-    if (pickerKey && repeatedDirection) return YES;
-
-    NSString *priorAnchor = self.keyPresentation == self.presentation ? self.anchor : nil;
-    self.input++;
-    self.anchor = self.webAction = nil;
-    // GPUI can bubble a key the IME declined, even after Input has
-    // unmarked text. Remember how this event began for submit and Escape.
-    self.composing = pickerKey && marked;
-    if (!active || (key && !pickerKey && !inWeb) || repeatedDirection) return NO;
-
-    // Cancel B before WebKit decides what to do with input in A. Never
-    // authorize that same Escape to dismiss A, even if its reply is delayed.
-    NSString *pending = self.target ?: self.waiting ?: self.queued;
-    if (inWeb && pending) [self cancelPending];
-    if (!key || marked) return NO;
-    if (chord && !inWeb) {
-        self.intent++;
-        [self invalidateSelection];
-        // Tab and plain arrows can move the picker without starting a new
-        // selection. Check this input again when the shortcut is dequeued.
-        [self emit:@{@"direction":e.keyCode == 125 ? @"next" : @"previous", @"input":@(self.input)}];
-        return YES;
-    }
-    if (inWeb && !e.isARepeat) {
-        if (chord) self.webAction = e.keyCode == 125 ? @"next" : @"previous";
-        else if (!flags && e.keyCode == 53) self.webAction = @"escape";
-        else if (flags == NSEventModifierFlagShift && e.keyCode == 48) self.webAction = @"focus";
-        if (self.webAction) {
-            self.anchor = chord ? (pending ?: priorAnchor) : nil;
-            self.keyPresentation = self.presentation;
-            // Queue a one-use number in the isolated main frame before
-            // AppKit forwards this key. No ticket or scope enters page JS.
-            BOOL cancelledEscape = pending && [self.webAction isEqual:@"escape"];
-            NSString *script = [NSString stringWithFormat:@"globalThis.lavishArm('%@',%llu)",
-                                self.webAction, cancelledEscape ? 0 : self.input];
-            if (cancelledEscape) self.webAction = nil;
-            [web evaluateJavaScript:script inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
-                  completionHandler:nil];
-        }
-    }
-    if (flags != NSEventModifierFlagCommand) return NO;
-    NSString *letter = e.charactersIgnoringModifiers.lowercaseString;
-    if ([letter isEqual:@"l"]) {
-        if (!e.isARepeat) {
-            self.intent++;
-            [self search];
-        }
-        return YES;
-    }
-    if ([letter isEqual:@"w"]) {
-        if (!e.isARepeat) {
-            self.intent++;
-            [self dismiss];
-        }
-        return YES;
-    }
-    return NO;
-}
-
-- (void)dismiss {
-    [self invalidateSelection];
-    [self emit:@{@"dismiss":@YES}];
-}
-
-- (void)webKey:(WKScriptMessage *)message {
-    SYReview *review = self.activeReview;
-    WKWebView *web = review.web;
-    id responder = web.window.firstResponder;
-    NSString *source = [message.frameInfo.request.URL.absoluteString componentsSeparatedByString:@"#"].firstObject;
-    if (!web || web != message.webView || ![source isEqual:review.session] ||
-        web.window != self.parent.window || !web.window.isKeyWindow || web.window.attachedSheet ||
-        ![responder isKindOfClass:NSView.class] || ![responder isDescendantOf:web]) return;
-    NSString *key = message.body[@"action"];
-    if (![self.webAction isEqual:key] || self.keyPresentation != self.presentation ||
-        ![message.body[@"input"] isEqual:@(self.input)]) return;
-    self.webAction = nil;
-    if ([key isEqual:@"focus"]) [self searchFromWeb:YES];
-    else if ([key isEqual:@"escape"]) {
-        [self invalidateSelection];
-        [self emit:@{@"dismiss":@YES, @"input":@(self.input)}];
-    } else {
-        // Another direction can supersede this reply before the picker
-        // consumes it. Keep the cancelled target as the cursor until the
-        // picker reserves its next selection or unrelated input clears it.
-        [self emit:@{@"direction":key, @"web":@YES, @"anchor":self.anchor ?: @"", @"input":@(self.input)}];
-    }
-}
-
 - (void)emit:(NSDictionary *)message {
-    if (!self.copyID || !self.subscribed) return;
-    // Catalog delivery is independent of cursor movement. Selection
-    // effects must still belong to this intent when nextCommand drains.
-    if (!message[@"rows"] && !message[@"catalogError"] && !message[@"retired"]) {
-        NSMutableDictionary *reply = [message mutableCopy];
-        reply[@"intent"] = @(self.intent);
-        message = reply;
-    }
+    if (!self.copyID) return;
     NSData *json = [NSJSONSerialization dataWithJSONObject:message options:0 error:nil];
     if (json) self.notify(self.copyID, [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
 }
 - (void)invalidateSelection {
     self.revision++;
     self.detachedKeyboardOwner = nil;
-    self.focusRequested = self.trailing = NO;
-    self.input++;
-    self.webAction = self.anchor = self.queued = self.waiting = self.target = nil;
-    self.expectedRoute = nil;
     self.desired = nil;
-    // This object is never one of the two retained documents.
-    SYReview *pending = self.provisional;
-    self.provisional = nil;
-    pending.cancelled = YES;
-    pending.ready = nil;
-    [pending.client invalidateAndCancel];
-    [pending.web stopLoading];
+    self.target = nil;
 }
 - (void)cancelPending {
-    // Supersede queued requests and any earlier focus or offer replies,
-    // including those already handed off to the picker command channel.
-    self.intent++;
     [self invalidateSelection];
     [self emit:@{@"cancelled":@YES}];
 }
 - (void)fail:(NSString *)error {
-    NSString *scope = self.target ?: self.waiting;
-    [self invalidateSelection];
-    [self emit:@{@"error":error, @"scope":scope ?: @""}];
+    self.desired = nil;
+    [self emit:@{@"error":error}];
 }
 
 - (void)search {
-    [self searchFromWeb:NO];
-}
-- (void)searchFromWeb:(BOOL)fromWeb {
     [self invalidateSelection];
     if (self.compact && !self.searching) self.presentation++;
     self.searching = YES;
     self.focusRequested = NO;
     [self publish];
-    [self emit:@{@"search":@YES, @"input":@(fromWeb ? self.input : 0)}];
+    [self emit:@{@"search":@YES}];
 }
 - (void)publish {
-    if (!self.copyID || !self.subscribed) return;
     NSMutableArray *retained = [NSMutableArray new];
     for (SYReview *review in self.pool.allValues) {
-        NSMutableDictionary *item = [displayRow(review.row) mutableCopy];
-        item[@"replaced"] = @(self.installationChanged || ![self.catalog accepts:review.row]);
-        item[@"unverified"] = @(review.unverified);
+        NSMutableDictionary *item = [review.row mutableCopy];
+        [item removeObjectForKey:@"lavish_url"];
+        NSString *machine = item[@"machine"];
+        NSString *binding = machine ? self.bindings[machine] : nil;
+        item[@"replaced"] = @(binding && ![binding isEqual:item[@"lavish_binding"]]);
+        [item removeObjectForKey:@"lavish_binding"];
         item[@"slot"] = @(review.slot);
         item[@"owner"] = review.owner;
         item[@"page"] = review.page;
@@ -819,8 +640,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
     }
     [retained sortUsingDescriptors:@[[NSSortDescriptor sortDescriptorWithKey:@"slot" ascending:YES]]];
     [self emit:@{@"retained":retained, @"visible":self.visible ?: @"", @"compact":@(self.compact),
-                 @"searching":@(self.searching), @"activated":@(self.activated), @"restored":@(self.restored)}];
-    self.activated = self.restored = NO;
+                 @"searching":@(self.searching)}];
 }
 // During a reload the selection survives, but neither the interactive surface
 // nor privileged callbacks may use it until its bootstrap is verified.
@@ -850,9 +670,7 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
 - (void)show:(SYReview *)review {
     self.presentation++;
     self.previous = self.visible = review.row[@"lavish_scope"];
-    self.provisional = nil;
-    self.target = self.anchor = nil;
-    self.activated = YES;
+    self.target = nil;
     self.searching = NO;
     // Consume this once, when the next GPUI frame includes the document.
     // Ordinary redraws must not steal focus back from the search input.
@@ -864,9 +682,10 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
 // against the digest on every read, even for a hidden, no-longer-preferred
 // report. Also reject a changed install record or a known replacement locally.
 - (BOOL)retains:(SYReview *)review {
+    NSString *machine = review.row[@"machine"];
     return !review.crashed && self.pool[review.row[@"lavish_scope"]] == review &&
         [self.installation isEqual:[self record]] &&
-        !self.installationChanged && [self.catalog accepts:review.row];
+        (!machine.length || [review.row[@"lavish_binding"] isEqual:self.bindings[machine]]);
 }
 
 - (NSDictionary *)record {
@@ -879,226 +698,196 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
     return install;
 }
 
-// Installation changes revoke every route, including pending work. A live
-// store belongs to its original home until both draft slots are released.
-- (BOOL)checkInstall {
-    NSDictionary *install = [self record];
-    if ([install isEqual:self.installation]) {
-        self.installationChanged = NO;
-        return YES;
-    }
-    BOOL replacing = self.installation != nil;
-    self.snapshot++;
-    self.reading = NO;
-    self.catalog = nil;
-    self.catalogError = nil;
-    if (self.target || self.waiting || self.queued) [self cancelPending];
-    self.installationChanged = self.pool.count != 0;
-    if (self.installationChanged || !install) {
-        self.catalogError = self.installationChanged ? @"Installation changed. Return to a draft or release both reports." :
-            @"Install the Shipyard status panel with crew mods sync.";
-        [self emit:@{@"catalogError":self.catalogError, @"reset":@YES}];
-        [self publish];
-        return NO;
-    }
-    self.installation = install;
-    self.home = install[@"home"];
-    self.store = nil;
-    if (replacing) [self emit:@{@"catalogError":@"Installation changed. Refreshing reports.", @"reset":@YES}];
-    return YES;
-}
-
-- (void)publishCatalog {
-    if (!self.copyID || !self.subscribed) return;
-    SYCatalog *catalog = self.catalog;
-    NSMutableDictionary *msg = [NSMutableDictionary dictionaryWithDictionary:
-        @{@"generation":@(self.snapshot), @"refreshing":@(self.reading)}];
-    if (catalog) {
-        msg[@"observed"] = @(catalog.observed * 1000);
-        msg[@"stale"] = @(self.catalogError || !catalog.recent);
-        msg[@"rows"] = catalog.rows;
-        msg[@"machines"] = catalog.machines;
-    }
-    if (self.catalogError) msg[@"catalogError"] = self.catalogError;
-    if (catalog || self.catalogError) [self emit:msg];
-}
-
-- (void)changed {
-    [self invalidateSelection];
-    [self emit:@{@"error":@"Report changed. Select it again.", @"invalid":@YES}];
-}
-
-// A retained earlier page can outlive its preferred row. A provisional
-// document cannot. Check the complete route again at every async handoff.
-- (BOOL)currentRoute:(NSDictionary *)row {
-    NSString *scope = row[@"lavish_scope"];
-    return row && [self.catalog accepts:row] &&
-        (self.catalog.lookup[scope] || self.pool[scope]) &&
-        (!self.expectedRoute || sameRoute(self.expectedRoute, row));
-}
-
-- (void)commit:(SYCatalog *)catalog {
-    self.reading = NO;
-    if (catalog) {
-        self.catalog = catalog;
-        self.catalogError = nil;
-        for (SYReview *review in self.pool.allValues) {
-            NSDictionary *updated = catalog.lookup[review.row[@"lavish_scope"]];
-            if (updated && sameRoute(updated, review.row)) review.row = updated;
-        }
-    } else {
-        self.catalogError = @"Couldn’t refresh reports.";
-    }
-    // Revoke before sending any new list. No old request may finish into
-    // the new snapshot, even when the picker has not processed the update.
-    if (self.provisional && (!catalog || ![self currentRoute:self.provisional.row])) [self changed];
-    [self publishCatalog];
-    [self publish];
-    if (self.trailing) {
-        self.trailing = NO;
-        [self refresh];
-    } else if (self.desired) {
-        void (^activate)(void) = self.desired;
-        self.desired = nil;
-        if (catalog) activate();
-        else [self fail:@"Report unavailable. Refresh and try again."];
-    }
-}
-
-// A read is installation-scoped. Remounts replace the subscriber without
-// restarting a worker or inheriting a selection from the old popup.
+// Read the exact installation selected by crew mods sync. Paths and the crew
+// binary never come from a mod command. No URLs enter argv or shared storage.
 - (void)refresh {
-    if (![self checkInstall] || self.reading) return;
+    if (self.reading) return;
+    NSDictionary *install = [self record];
+    if (!install) { [self fail:@"Install the Shipyard status panel with crew mods sync."]; return; }
     self.reading = YES;
-    uint64_t generation = ++self.snapshot;
-    NSDictionary *install = self.installation;
-    SYCatalog *previous = self.catalog, *result = [SYCatalog new];
-    result.observed = NSDate.date.timeIntervalSince1970;
-    result.started = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t snapshot = ++self.snapshot;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        BOOL valid = [result read:install previous:previous];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (generation != self.snapshot) return;
-            if (![install isEqual:[self record]]) {
-                if ([self checkInstall]) {
-                    [self emit:@{@"catalogError":@"Installation changed. Refresh reports.", @"reset":@YES}];
-                }
-                return;
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:install[@"crew"]];
+        task.currentDirectoryURL = [NSURL fileURLWithPath:install[@"root"]];
+        NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy];
+        [env removeObjectsForKeys:@[@"SHIPYARD_TASK",@"SHIPYARD_STEP",@"SHIPYARD_MATE",@"SHIPYARD_FIRSTMATE_OFFLINE",
+            @"SHIPYARD_FIRST_MATE_OFFLINE",@"HC_TERMINAL_ID",@"HC_TERMINAL_SOCKET",@"HC_SCOPE"]];
+        [env addEntriesFromDictionary:@{@"SHIPYARD_ROOT":install[@"root"], @"SHIPYARD_HOME":install[@"home"],
+            @"SHIPYARD_AGENT_ID":@"you",@"SHIPYARD_ROLE":@"you",@"SHIPYARD_OUTPUT":@"plain"}];
+        task.environment = env;
+        task.arguments = @[@"bearings",@"--panel",@"--active-limit",@"0",@"--recent-limit",@"0",@"--recent-hours",@"0",@"--dismissed"];
+        NSPipe *pipe = [NSPipe pipe];
+        task.standardOutput = pipe;
+        task.standardError = NSFileHandle.fileHandleWithNullDevice;
+        task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+        NSDictionary *data = nil;
+        if ([task launchAndReturnError:nil]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90*NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+                if (task.running) [task terminate];
+            });
+            NSData *result = [pipe.fileHandleForReading readDataToEndOfFile];
+            [task waitUntilExit];
+            if (!task.terminationStatus && result.length < 32 * 1024 * 1024) {
+                data = [NSJSONSerialization JSONObjectWithData:result options:0 error:nil];
             }
-            [self commit:valid ? result : nil];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.snapshot != snapshot) return;
+            self.reading = NO;
+            if (![install isEqual:[self record]] || ![data isKindOfClass:NSDictionary.class] ||
+                ![data[@"schema"] isEqual:@"shipyard.bearings.v1"]) {
+                [self fail:@"Task list unavailable. Showing last known reports."]; return;
+            }
+            if (self.pool.count && ![self.installation isEqual:install]) {
+                [self fail:@"Installation changed. Finish or release open reports first."]; return;
+            }
+            // Share only this installation's ephemeral preferences, including
+            // explicit Vim choices. Session storage remains per top-level view.
+            if (![self.installation isEqual:install]) {
+                self.store = WKWebsiteDataStore.nonPersistentDataStore;
+                self.bindings = @{};
+            }
+            self.installation = install;
+            self.home = install[@"home"];
+            NSMutableDictionary *bindings = [NSMutableDictionary new];
+            for (NSDictionary *info in data[@"machines"]) {
+                if ([info[@"name"] isKindOfClass:NSString.class] && matches(info[@"lavish_binding"], @"[a-f0-9]{64}"))
+                    bindings[info[@"name"]] = info[@"lavish_binding"];
+            }
+            self.bindings = bindings;
+            NSMutableArray *rows = [NSMutableArray new];
+            NSMutableDictionary *lookup = [NSMutableDictionary new];
+            for (NSString *group in @[@"needs_you",@"active",@"snoozed",@"recently_done",@"dismissed"]) {
+                for (NSDictionary *source in data[group]) {
+                    NSMutableDictionary *row = [NSMutableDictionary new];
+                    for (NSString *field in @[@"id",@"machine",@"project",@"title",@"active_step",@"state",@"terminal_status",
+                         @"waiting_for",@"waiting_since",@"wait_epoch",@"wait_mark",@"waking",@"lavish_updated_at",@"lavish_scope"]) {
+                        if (source[field]) row[field] = source[field];
+                    }
+                    // Only the laptop may certify a local live step, by
+                    // matching its home, task and step for a pane action.
+                    if (!source[@"machine"] && !source[@"pane_action"] &&
+                        ([row[@"terminal_status"] isEqual:@"working"] || [row[@"terminal_status"] isEqual:@"starting"]))
+                        row[@"terminal_status"] = @"unknown";
+                    row[@"group"] = group;
+                    if ([[SYReview alloc] initWithRow:source]) {
+                        NSString *scope = row[@"lavish_scope"];
+                        lookup[scope] = [row mutableCopy];
+                        lookup[scope][@"lavish_url"] = source[@"lavish_url"];
+                        if (row[@"machine"]) lookup[scope][@"lavish_binding"] = bindings[row[@"machine"]];
+                    } else {
+                        [row removeObjectForKey:@"lavish_scope"];
+                    }
+                    [rows addObject:row];
+                }
+            }
+            // Machine diagnostics can include transport details. The rail
+            // only needs the machine name and whether this read failed.
+            NSMutableArray *machines = [NSMutableArray new];
+            for (NSDictionary *info in data[@"machines"]) {
+                if (![info[@"name"] isKindOfClass:NSString.class]) continue;
+                [machines addObject:@{@"name":info[@"name"], @"error":@(info[@"error"] != nil)}];
+            }
+            self.catalog = lookup;
+            [self emit:@{@"rows":rows, @"machines":machines}];
+            [self publish];
+            void (^activate)(void) = self.desired;
+            self.desired = nil;
+            if (activate) activate();
         });
     });
 }
 
-// Both opening paths join the same first read. The overlay channel queues
-// replies even when a panel click arrives before the mod's initial request.
-- (void)start:(BOOL)exact {
-    if (!self.fresh) return;
-    self.fresh = NO;
-    self.subscribed = YES;
-    if (![self checkInstall]) return;
-    SYReview *previous = self.previous ? self.pool[self.previous] : nil;
-    if (!exact && previous && !previous.unverified && [self retains:previous]) {
-        self.presentation++;
-        self.visible = self.previous;
-        self.restored = YES;
-    }
-    [self publish];
-    [self refresh];
-    [self publishCatalog];
-}
-
+// Keep the scope and its intended presentation together until Bearings
+// returns. A browser click requires a binding read started after that click.
 - (void)resolve:(NSString *)scope browser:(BOOL)browser {
-    [self invalidateSelection];
+    // A switch starts at selection, before even the Bearings read. An old
+    // reload may otherwise commit while the next document is still loading.
     if (!browser) self.presentation++;
-    NSDictionary *prior = self.installation;
-    if (![self checkInstall]) {
-        [self fail:@"Installation unavailable."]; return;
-    }
-    if (prior && ![prior isEqual:self.installation]) {
-        [self changed];
-        [self refresh];
-        return;
-    }
-    SYReview *old = self.pool[scope];
-    self.expectedRoute = old.row ?: self.catalog.lookup[scope];
-    if (!browser && (old || (!self.catalogError && self.catalog.recent && self.expectedRoute))) {
-        [self activate:scope browser:NO];
-        return;
-    }
-    // Never use a cached or already-started read to authorize a browser
-    // handoff. Cancellation drops the trailing read as well as its action.
-    self.waiting = scope;
-    self.trailing = browser && self.reading;
+    [self invalidateSelection];
     __weak SYHost *weak = self;
     self.desired = ^{ [weak activate:scope browser:browser]; };
+    if (browser) self.reading = NO;
     [self refresh];
 }
 
+// A panel selection can arrive while an earlier review fills a compact
+// popup. Bring back the rail so its named browser action remains visible.
 - (void)offerBrowser:(NSString *)scope reason:(NSString *)reason {
-    [self search];
-    [self emit:@{reason:scope, @"scope":scope}];
+    if (!self.searching) [self search];
+    [self emit:@{reason:scope}];
 }
 
-// Return is a deliberate route to a draft, even if its machine changed.
-// Never navigate, reload or hand off that document using a new enrollment.
-- (void)returnTo:(NSString *)scope {
-    [self invalidateSelection];
-    SYReview *old = self.pool[scope];
-    if (!old || old.crashed || old.unverified) { [self changed]; return; }
-    [self show:old];
-}
-
-- (BOOL)canFinish:(SYReview *)review revision:(uint64_t)revision {
-    if (self.revision != revision || self.provisional != review) return NO;
-    if (!self.copyID || self.covered || !self.parent.window.isKeyWindow || self.parent.window.attachedSheet) {
-        [self cancelPending]; return NO;
-    }
-    // A changed installation invalidates the whole catalog immediately,
-    // including the routes behind the other rows and any retained drafts.
-    NSDictionary *install = self.installation;
-    if (![self checkInstall] || ![install isEqual:self.installation]) return NO;
-    if (![self currentRoute:review.row]) { [self changed]; return NO; }
-    return YES;
-}
-
+// The mod names a row by a digest issued by the laptop. Never accept a URL,
+// file path or arbitrary executable from the overlay. Stale completions may
+// neither replace the selected page nor steal first responder from the rail.
 - (void)activate:(NSString *)scope browser:(BOOL)browser {
-    self.waiting = nil;
+    if (![scope isKindOfClass:NSString.class]) return;
+    self.desired = nil;
     SYReview *old = self.pool[scope];
-    NSDictionary *row = old.row ?: self.catalog.lookup[scope];
-    if (![self currentRoute:row] || (old && (old.crashed || old.unverified))) {
-        [self changed]; return;
+    // Bearings lists only the preferred page. A retained earlier page has
+    // its own verified URL, but may no longer have the same enrollment.
+    NSDictionary *row = old.row ?: self.catalog[scope];
+    NSString *machine = row[@"machine"];
+    if (!row || (browser && old && machine.length &&
+        ![row[@"lavish_binding"] isEqual:self.bindings[machine]])) {
+        [self fail:@"Report changed. Refresh and select it again."]; return;
     }
-    if (!browser && old) { [self show:old]; return; }
-    if (!browser && self.pool.count >= 2) { [self offerBrowser:scope reason:@"full"]; return; }
+    if ([self.target isEqual:scope] && !browser) return;
+    if (!browser) self.presentation++;
+    uint64_t request = ++self.revision;
+    self.target = nil;
+    if (old && !browser) {
+        if (old.crashed) [self fail:@"Web process exited. Unsent changes may be lost. Release before reloading."];
+        else [self show:old];
+        return;
+    }
+    if (![self.installation isEqual:[self record]]) {
+        [self fail:@"Installation changed. Finish or release open reports first."]; return;
+    }
+    if (!browser && self.pool.count >= 2) {
+        [self offerBrowser:scope reason:@"full"]; return;
+    }
     self.target = scope;
-    uint64_t request = self.revision;
     SYReview *review = [[SYReview alloc] initWithRow:row];
-    self.provisional = review;
-    if (!browser) {
-        if (!self.store) self.store = WKWebsiteDataStore.nonPersistentDataStore;
-        [review prepareRules];
-    }
+    // Bound the lifetime of loads whose navigation delegate never fires.
+    // A cancelled request may complete, but cannot claim a retained slot.
+    __weak SYReview *pending = review;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45*NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (self.revision == request && self.target) [self fail:@"Review timed out. Select it to retry."];
+        if (pending.ready) {
+            [pending.web stopLoading];
+            [pending finish:@"Review timed out. Select it to retry."];
+        }
     });
     [review verify:self.home browser:browser then:^(NSString *problem) {
-        if (![self canFinish:review revision:request]) return;
-        if (problem) { [self fail:problem]; return; }
+        if (self.revision != request) return;
+        if (problem || ![self.installation isEqual:[self record]]) {
+            self.target = nil; [self fail:problem ?: @"Installation changed."]; return;
+        }
         if (browser) {
-            self.provisional = nil;
             self.target = nil;
             if (![NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:row[@"lavish_url"]]]) {
                 [self fail:@"Browser unavailable. Try again."];
                 return;
             }
-            [self emit:@{@"browser":@YES, @"scope":scope}];
+            [self emit:@{@"browser":@YES}];
             return;
         }
-        if (review.browserOnly) { [self offerBrowser:scope reason:@"fallback"]; return; }
+        if (review.browserOnly) {
+            self.target = nil;
+            [self offerBrowser:scope reason:@"fallback"];
+            return;
+        }
         [review loadWithStore:self.store then:^(NSString *error) {
-            if (![self canFinish:review revision:request]) return;
-            if (error) { [self fail:error]; return; }
+            if (self.revision != request) return;
+            self.target = nil;
+            if (!self.parent.window || self.parent.window.attachedSheet) {
+                [self fail:@"Review paused. Select it again."]; return;
+            }
+            if (error || ![self.installation isEqual:[self record]]) {
+                [self fail:error ?: @"Installation changed."]; return;
+            }
             if (review.browserOnly) { [self offerBrowser:scope reason:@"fallback"]; return; }
             SYReview *other = self.pool.allValues.firstObject;
             review.slot = other.slot == 1 ? 2 : 1;
@@ -1108,9 +897,16 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
                 SYReview *active = weak.activeReview;
                 if (active.web == message.webView) [active openLink:message];
             };
-            review.interaction.key = ^(WKScriptMessage *message) { [weak webKey:message]; };
+            review.interaction.exit = ^(WKWebView *web, BOOL dismiss) {
+                SYHost *host = weak;
+                if (host.activeReview.web != web) return;
+                if (dismiss) [host emit:@{@"dismiss":@YES}]; else [host search];
+            };
             review.host = self;
-            review.lost = ^{ [weak publish]; };
+            review.lost = ^{
+                [weak publish];
+                [weak fail:@"Web process exited. Unsent work may be lost. Release before reloading."];
+            };
             [self show:review];
         }];
     }];
@@ -1118,7 +914,6 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
 - (void)releaseReview:(NSString *)scope {
     SYReview *r = self.pool[scope];
     if (!r || !self.parent.window || self.parent.window.attachedSheet) return;
-    [self invalidateSelection];
     NSAlert *alert = [NSAlert new];
     alert.messageText = [NSString stringWithFormat:@"Release #%ld · %@ on %@?", (long)r.slot, r.row[@"id"], r.row[@"machine"] ?: @"Laptop"];
     alert.informativeText = [NSString stringWithFormat:@"%@ · %@\n\nUnsent comments and attachments may be lost. Dismiss the popup instead to keep them.", r.owner, r.page];
@@ -1138,45 +933,25 @@ typedef NS_ENUM(NSInteger, SYBootstrap) { SYInvalid, SYBrowserOnly, SYSupported 
 // Rust only calls these functions on GPUI's main thread. The parent is
 // borrowed while mounted, so closing the workspace cannot keep it alive.
 static SYHost *host;
-
-// The visible panel can warm the report list once, without a document,
-// monitor, keyboard owner, mod subscriber or repeating background poll.
-void sy_prime(const char *path) {
-    if (host) return;
-    SYHost *candidate = [SYHost new];
-    candidate.installPath = [NSString stringWithUTF8String:path];
-    if (![candidate record]) return;
-    host = candidate;
-    [host refresh];
-}
-
 void sy_mount(void *parent, uint64_t copyID, const char *path, SYNotify notify,
               bool compact, bool covered) {
     NSView *view = (__bridge NSView *)parent;
     if (!copyID && (!host || view != host.parent || !host.copyID)) return;
     if (!host) host = [SYHost new];
-    [host monitorWindow];
     BOOL changing = host.copyID != copyID || view != host.parent;
     // Crossing the breakpoint only changes document visibility during search.
-    BOOL uncovered = host.covered && !covered;
-    if (changing || covered != host.covered || (compact != host.compact && host.searching)) {
-        host.presentation++;
-        host.input++;
-    }
+    if (changing || covered != host.covered || (compact != host.compact && host.searching)) host.presentation++;
     if (changing || covered != host.covered) {
-        if (host.target || host.desired || host.queued) [host cancelPending];
+        if (host.target || host.desired) [host cancelPending];
         if (changing) {
-            // This one dismissal belongs to the outgoing copy after the
-            // native host has already moved to a different window.
-            if (host.copyID && copyID && view != host.parent) [host emit:@{@"dismiss":@YES, @"retired":@YES}];
-            [host invalidateSelection];
-            host.subscribed = NO;
+            if (host.copyID && copyID && view != host.parent) [host emit:@{@"dismiss":@YES}];
+            host.snapshot++;
+            host.reading = NO;
+            host.copyID = 0;
             // Keep both documents, but do not flash the previously shown
             // one under a newly created header while selection resolves.
             host.visible = nil;
             host.fresh = YES;
-            host.intent++;
-            host.composing = NO;
             host.copyID = copyID;
             host.notify = notify;
             host.parent = copyID ? view : nil;
@@ -1190,8 +965,7 @@ void sy_mount(void *parent, uint64_t copyID, const char *path, SYNotify notify,
     if (!copyID) return;
     BOOL resize = host.compact != compact;
     host.compact = compact;
-    if (uncovered && !changing && host.fresh) [host start:NO];
-    else if (resize || changing || uncovered) [host publish];
+    if (resize || changing) [host publish];
 }
 
 void sy_on_unverified(SYDetach detach) { host.detach = detach; }
@@ -1219,42 +993,31 @@ void *sy_surface(uint64_t copyID, bool *focus) {
 // Dismissed and hidden documents can still have unsent work.
 bool sy_has_reviews(void) { return host.pool.count != 0; }
 
-// A picker gesture supersedes both native work and already queued
-// replies synchronously, before its request reaches the window queue.
-uint64_t sy_reserve(uint64_t copyID, const char *selection) {
-    if (!copyID || copyID != host.copyID || host.covered) return 0;
-    [host invalidateSelection];
-    if (selection) host.queued = [NSString stringWithUTF8String:selection];
-    return ++host.intent;
-}
-
-bool sy_current(uint64_t copyID, uint64_t intent, uint64_t input) {
-    return copyID && copyID == host.copyID && host.intent == intent && (!input || input == host.input);
-}
-
-bool sy_composing(uint64_t copyID) {
-    return copyID && copyID == host.copyID && host.composing;
-}
-
 void sy_request(uint64_t copyID, const char *action, const char *selection) {
     if (!copyID || copyID != host.copyID || host.covered) return;
     NSString *scope = [NSString stringWithUTF8String:selection];
-    if (!strcmp(action, "initial") || !strcmp(action, "present")) {
-        BOOL exact = !strcmp(action, "present") && scope.length;
-        [host start:exact];
-        if (exact) {
-            host.intent++;
-            [host emit:@{@"opening":scope}];
-            [host resolve:scope browser:NO];
-        }
-    } else if (!strcmp(action, "refresh")) {
-        if (host.fresh) [host start:NO]; else [host refresh];
-    } else if (!strcmp(action, "search")) [host search];
-    else if (!strcmp(action, "cancel")) [host invalidateSelection];
-    else if (scope.length && !host.parent.window.attachedSheet) {
-        if (!strcmp(action, "open")) [host resolve:scope browser:NO];
-        else if (!strcmp(action, "return")) [host returnTo:scope];
-        else if (!strcmp(action, "browser")) [host resolve:scope browser:YES];
-        else if (!strcmp(action, "release")) [host releaseReview:scope];
+    // A panel click enters through a private, typed request. It never
+    // travels through overlay props, command arguments or shared storage.
+    if (!strcmp(action, "present") && scope.length) {
+        host.fresh = NO;
+        [host emit:@{@"opening":scope}];
+        if (host.pool[scope]) [host activate:scope browser:NO];
+        else [host resolve:scope browser:NO];
     }
+    if (!strcmp(action, "refresh")) {
+        // Ordinary reopen restores the previous document beneath search.
+        // Exact opens suppress this step to avoid flashing the wrong page.
+        if (host.fresh && host.previous && [host.installation isEqual:[host record]]) {
+            host.presentation++;
+            host.visible = host.previous;
+        }
+        host.fresh = NO;
+        [host publish];
+        [host refresh];
+    }
+    if (!strcmp(action, "search")) [host search];
+    if (!strcmp(action, "cancel")) [host invalidateSelection];
+    if (!strcmp(action, "open")) [host activate:scope browser:NO];
+    if (!strcmp(action, "browser") && scope.length) [host resolve:scope browser:YES];
+    if (!strcmp(action, "release")) [host releaseReview:scope];
 }
