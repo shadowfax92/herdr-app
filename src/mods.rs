@@ -552,7 +552,7 @@ pub enum Request {
     // In-process only. No command dispatcher, overlay props or saved
     // layouts ever receive a selected Shipyard review.
     #[cfg(target_os = "macos")]
-    Lavish { sender: Option<u64>, action: String, scope: String },
+    Lavish { sender: Option<u64>, action: String, scope: String, intent: u64 },
     CloseOverlay { id: String },
     /// The OS window's title; `None` restores the default.
     SetWindowTitle(Option<String>),
@@ -1651,13 +1651,30 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     #[cfg(target_os = "macos")]
     match inst.name.as_str() {
         "shipyard-status" => return module.function("presentLavish", |a| {
-            request(Request::Lavish { sender: None, action: "present".into(), scope: a.string(0)?.to_owned() });
+            if a.len() != 1 { return Err(HostError::new("invalid Lavish panel request")); }
+            request(Request::Lavish { sender: None, action: "present".into(), scope: a.string(0)?.to_owned(), intent: 0 });
             Ok(HostValue::Bool(true))
         }).declarations(format!("{DECLARATIONS}\nexport function presentLavish(scope: string): boolean;")),
-        "shipyard-lavish" => return module.function("lavishRequest", move |a| {
-            request(Request::Lavish { sender: Some(copy), action: a.string(0)?.to_owned(), scope: a.string(1)?.to_owned() });
-            Ok(HostValue::Null)
-        }).declarations(format!("{DECLARATIONS}\nexport function lavishRequest(action: string, scope: string): void;")),
+        "shipyard-lavish" => return module
+            .function("lavishRequest", move |a| {
+                if a.len() != 4 { return Err(HostError::new("invalid Lavish request")); }
+                let (action, scope, ticket, handle) = (a.string(0)?, a.string(1)?, a.string(2)?, a.string(3)?);
+                let payload = crate::window::lavish::selection(action, scope, ticket, handle)
+                    .ok_or_else(|| HostError::new("invalid Lavish selection"))?;
+                // Reserve before entering the window queue. A reply from the
+                // previous selection may already be waiting in nextCommand.
+                let intent = crate::window::lavish::reserve(copy, action, scope);
+                if intent != 0 || action == "refresh" {
+                    request(Request::Lavish { sender: Some(copy), action: action.into(), scope: payload, intent });
+                }
+                Ok(HostValue::Null)
+            })
+            .function("lavishRegistration", move |_| Ok(HostValue::Number(crate::window::lavish::registration(copy) as f64)))
+            .function("lavishCurrent", move |a| {
+                Ok(HostValue::Bool(crate::window::lavish::current(copy, a.integer(0)? as u64, a.integer(1)? as u64)))
+            })
+            .function("lavishComposing", move |_| Ok(HostValue::Bool(crate::window::lavish::composing(copy))))
+            .declarations(format!("{DECLARATIONS}\nexport function lavishRequest(action: string, scope: string, ticket: string, handle: string): void;\nexport function lavishRegistration(): number;\nexport function lavishCurrent(intent: number, input: number): boolean;\nexport function lavishComposing(): boolean;")),
         _ => {}
     }
     if settings_frame {

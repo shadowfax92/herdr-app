@@ -213,12 +213,18 @@ those files or the generated guide. The app rewrites them on start.
   `"focusable": true` in `mod.json` lets `pane.go` move onto a copy; it receives
   `"focus"` from `nextCommand()` and focuses its own keyboard handle.
 - In the macOS fork, open **Lavish reports** with `mod.open {name:"shipyard-lavish"}`.
-  It reads the installation selected by `crew mods sync`. Embedded editing needs
-  a compatible watcher and verified response loading in WebKit (macOS 12+).
-  Otherwise choose **Open … in browser** for the selected task. Herdr rechecks
-  the report before handoff and skips the embedded editor.
-  Embedded drafts survive dismissal and reopening. Release and quit can lose unsent comments
-  and files. A browser handoff leaves unsent work in Herdr. With reviews open,
+  The popup uses the laptop installation selected by `crew mods sync`.
+  Search all pages newest first, including remote archives. Use ↑/↓ and
+  Return or click a result. ⌃⌘↓ goes older and ⌃⌘↑ newer, wrapping over
+  available matches. ⌘L selects search. Tab and Shift-Tab traverse actions.
+  Shift-Tab from an idle page returns to search. Escape backs out one step.
+  ⌘W dismisses without releasing editors. Refresh rechecks the sources.
+  With a current watcher and WebKit (macOS 12+), Lavish restores saved
+  drafts and files for the exact review. Two views stay warm. If Lavish
+  cannot confirm a save, Return to the protected editor and retry later.
+  An older installation keeps the preferred reports and two-view limit.
+  Release and quit can lose unsaved edits. Open in browser verifies the
+  target again and does not transfer drafts. With reviews open,
   Herdr's Quit menu (⌘Q by default) and in-app quit, restart and update commands ask for
   confirmation. `herdr-app do` refuses those commands. Dock quit and system
   termination can skip the warning.

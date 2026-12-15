@@ -1138,13 +1138,22 @@ has 124 programs (agents, editors, runtimes, tools, databases, infra);
 
 - In the macOS fork, bind an unused shortcut to `mod.open:shipyard-lavish`
   for Shipyard's **Lavish reports** popup. It needs the status panel installed
-  by `crew mods sync`. Pick a task in the popup. Embedded editing needs a
-  compatible watcher and WebKit that can load a verified response (macOS 12+).
-  Otherwise Herdr offers **Open … in browser** below the list before an editor
-  opens. Herdr rechecks the report when you choose that action. Keep review
-  links out of settings, command arguments and layouts. Dismissal keeps up to
-  two live embedded reviews and their drafts across report reopenings,
-  while release or quit can discard drafts. With reviews retained, Herdr's
+  by `crew mods sync`. Search by task, title, project, machine, agent,
+  secondmate, owner or page. All matching reviews appear newest first,
+  including sibling pages and history. Refresh checks all machines. Stale
+  rows are display only. An older installation lists preferred reviews only.
+  Use ↑/↓ then Return, or click. ⌃⌘↓ opens the next older match and ⌃⌘↑
+  the newer one, wrapping at the ends. ⌘L selects search. Tab and Shift-Tab
+  move between controls. Shift-Tab from an idle report returns to search.
+  Escape backs out one step. ⌘W dismisses the popup and keeps the editors.
+  Embedded editing requires a compatible watcher and verified WebKit loads
+  (macOS 12+). The two live views can serve any number of reports. Lavish
+  restores saved comments and files only for the same verified opening.
+  If a view cannot be saved, use Return to finish editing, retry the selection
+  or explicitly Release it. Release and quit can lose tab-only or unsaved work.
+  Open in browser rechecks the selection and leaves embedded drafts here.
+  Keep review links out of settings, command arguments and layouts.
+  With reviews retained, Herdr's
   Quit menu (⌘Q by default) and in-app quit, restart and update commands ask for confirmation.
   `herdr-app do` refuses those commands until release. A Dock quit or system
   shutdown can bypass the warning.
