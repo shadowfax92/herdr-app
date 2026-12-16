@@ -64,8 +64,9 @@ static NSDictionary *registration(NSString *path, BOOL allowLegacy) {
 
 // Only a panel click can start without a ticket. A fresh resolve before
 // adoption also fences peer changes while a provisional WebKit view loaded.
-static void resolveTarget(NSDictionary *pin, NSString *scope, NSString *ticket, void (^done)(NSDictionary *)) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+static void resolveTarget(NSOperationQueue *queue, NSDictionary *pin, NSString *scope, NSString *ticket,
+                          void (^done)(NSDictionary *)) {
+    [queue addOperationWithBlock:^{
         NSTask *task = [NSTask new];
         task.executableURL = [NSURL fileURLWithPath:pin[@"client"]];
         task.currentDirectoryURL = [NSURL fileURLWithPath:pin[@"root"]];
@@ -95,5 +96,5 @@ static void resolveTarget(NSDictionary *pin, NSString *scope, NSString *ticket, 
                 [[NSURL URLWithString:r[@"lavish_url"]].port isEqual:pin[@"port"]]) target = r;
         }
         dispatch_async(dispatch_get_main_queue(), ^{ done(target); });
-    });
+    }];
 }

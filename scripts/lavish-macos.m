@@ -318,7 +318,7 @@ static void checkKeyboard(NSWindow *window, SYReview *review) {
 }
 
 // Exercise the real top-frame bridge. Only the frozen document holding
-// this attempt's challenge may release a slot, even on a delayed reply.
+// this attempt's challenge may be recycled, even on a delayed reply.
 static void checkRelease(WKWebView *web) {
     SYReview *probe = [SYReview new];
     probe.web = web;
@@ -404,9 +404,75 @@ static void checkTargets(NSWindow *window, NSDictionary *local) {
     SYReview *held = host.activeReview;
     assert(held && !held.capability);
     checkJS(held.web, @"document.querySelector('textarea').value='volatile';true");
+
+    // Two tab-only views must not prevent the next verified load. Use
+    // separate scoped frames on the same disposable loopback watcher.
+    NSString *second = [@"c" stringByPaddingToLength:64 withString:@"c" startingAtIndex:0];
+    NSString *third = [@"d" stringByPaddingToLength:64 withString:@"d" startingAtIndex:0];
+    for (NSString *next in @[second, third]) {
+        row[@"lavish_scope"] = next;
+        save();
+        [host openTarget:next ticket:ticket handle:nil browser:NO reload:NO];
+        waitFor(^BOOL{ return !host.target; });
+        assert([host.visible isEqual:next] && !host.activeReview.capability);
+        assert(!messages.lastObject[@"full"] && !messages.lastObject[@"fallback"]);
+        if (next == second) checkJS(host.activeReview.web, @"document.querySelector('textarea').value='two';true");
+    }
+    assert(host.pool.count == 3 && host.pool[scope] == held && launches.count == 1);
+    checkJS(host.pool[second].web, @"document.querySelector('textarea').value==='two'");
+    for (NSDictionary *item in messages.lastObject[@"retained"]) assert(!item[@"slot"]);
+
+    // Pause the queue so ten overlapping selections are deterministic.
+    // Superseded clients must not consume the watcher's connection budget.
+    host.resolutions.suspended = YES;
+    for (int i = 0; i < 10; i++) {
+        NSString *next = i % 2 ? third : second;
+        assert(sy_reserve(1, false, next.UTF8String));
+        sy_request(1, "open", [NSString stringWithFormat:@"%@:%@:", next, ticket].UTF8String);
+    }
+    NSInteger pending = 0;
+    for (NSOperation *operation in host.resolutions.operations) if (!operation.cancelled) pending++;
+    assert(pending == 1);
+    host.resolutions.suspended = NO;
+    waitFor(^BOOL{ return !host.target; });
+    assert([host.visible isEqual:third] && !messages.lastObject[@"error"]);
+    row[@"lavish_scope"] = scope;
+
+    // A return racing cleanup keeps the original view. Only a later
+    // challenge issued after hiding it again can retire that document.
+    SYReview *other = host.pool[second];
+    other.capability = @{@"document":@"other"};
+    checkJS(other.web, @"window.LavishDraftV1={prepareRelease(request){document.body.inert=true;"
+                       "return new Promise(resolve=>window.finishProof=()=>resolve({...request,sequence:2,"
+                       "revision:1,status:'safe',reason:'committed'}))},resume(){document.body.inert=false}};true");
+    [host recycle:other];
+    checkJS(other.web, @"document.body.inert");
+    [host show:other];
+    checkJS(other.web, @"finishProof();!document.body.inert && document.querySelector('textarea').value==='two'");
+    [host recycle:other];
+    assert(!other.challenge && host.activeReview == other);
+    [host show:host.pool[third]];
+    [host recycle:other];
+    checkJS(other.web, @"finishProof();true");
+    waitFor(^BOOL{ return !host.pool[second]; });
+    assert([host.visible isEqual:third] && host.pool[scope] == held);
+
+    // Interrupt a real WebKit freeze. The refused/late reply must neither
+    // remove the view nor restart page activity after it goes offline.
+    held.capability = @{@"document":@"test"};
+    checkJS(held.web, @"window.LavishDraftV1={prepareRelease(request){document.body.inert=true;"
+                      "return new Promise(resolve=>window.reply=()=>resolve({...request,sequence:1,"
+                      "revision:1,status:'safe',reason:'committed'}))},resume(){window.resumed=true}};true");
+    NSString *payload = [NSString stringWithFormat:@"%@:%@:%@", scope, ticket, held.handle];
+    sy_request(1, "recycle", [payload stringByAppendingString:@"9"].UTF8String);
+    assert(!held.challenge);
+    sy_request(1, "recycle", payload.UTF8String);
+    checkJS(held.web, @"document.body.inert");
     host.visible = nil;
     [host isolate:held];
     waitFor(^BOOL{ return held.isolated; });
+    checkJS(held.web, @"reply();!document.body.inert && !window.resumed");
+    assert(!held.challenge && host.pool[scope] == held);
     row[@"ticket"] = scope;
     save();
     for (NSString *bad in @[@"99", @""]) {
@@ -420,12 +486,35 @@ static void checkTargets(NSWindow *window, NSDictionary *local) {
     waitFor(^BOOL{ return !host.target; });
     assert(host.activeReview == held && [held.row[@"ticket"] isEqual:ticket]);
     checkJS(held.web, @"document.querySelector('textarea').readOnly && document.querySelector('textarea').value==='volatile'");
+    checkJS(held.web, @"document.querySelector('textarea').focus();document.querySelector('button').disabled=false;true");
+    checkJS(held.web, @"document.activeElement.tagName==='TEXTAREA' && document.querySelector('button').disabled");
     host.visible = nil;
     row[@"opening"] = @2;
     save();
     [host openTarget:scope ticket:scope handle:held.handle browser:NO reload:NO];
     waitFor(^BOOL{ return !host.target; });
     assert(!host.visible && host.pool[scope] == held && launches.count == 1);
+
+    // The legacy adapter has no durable draft proof. It must reuse even a
+    // non-preferred original view after opening a third preferred page.
+    host = [PinnedHost new];
+    host.parent = window.contentView;
+    host.home = root;
+    host.installation = @{@"legacy":@YES, @"home":root};
+    host.store = WKWebsiteDataStore.nonPersistentDataStore;
+    host.copyID = 1;
+    host.notify = capture;
+    for (NSString *next in @[scope,second,third,scope]) {
+        NSMutableDictionary *legacy = [local mutableCopy];
+        legacy[@"lavish_scope"] = next;
+        host.catalog = @{next:legacy};
+        [host activate:next browser:NO];
+        waitFor(^BOOL{ return !host.target; });
+        assert([host.visible isEqual:next] && launches.count == 1);
+        if (host.pool.count == 1) checkJS(host.activeReview.web, @"document.querySelector('textarea').value='legacy';true");
+    }
+    assert(host.pool.count == 3);
+    checkJS(host.activeReview.web, @"document.querySelector('textarea').value==='legacy'");
 }
 
 static void checkWebKit(NSString *origin, NSDictionary *row) {

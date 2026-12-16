@@ -15,12 +15,12 @@ if (process.platform === "darwin") test("native Lavish handoff and watcher compa
     // A private watcher lets WebKit drive its own reload, including the
     // provisional and committed navigation callbacks, without a live core.
     const key = "61abcdef01234567";
-    const base = "/embedded/" + "b".repeat(64);
     let reopenReads = 0;
     const server = Bun.serve({
       hostname: "127.0.0.1", port: 0,
       async fetch(req) {
         const path = new URL(req.url).pathname;
+        const base = path.match(/^\/embedded\/[a-f0-9]{64}/)?.[0] || "/embedded/" + "b".repeat(64);
         const { mode, opening } = JSON.parse(await readFile(join(dir, "mode"), "utf8"));
         const protocol = mode === "drift" ? 8 : 7;
         if (path === "/health") return Response.json({
@@ -38,7 +38,7 @@ if (process.platform === "darwin") test("native Lavish handoff and watcher compa
         // must not replace the retained document with an unchecked opening.
         if (mode === "bad-bootstrap" || (mode === "pinned" && ++reopenReads > 1)) state.opening++;
         const html = `<script id="lavish-bootstrap" type="application/json">${JSON.stringify(state)}</script>
-          <a href="https://example.invalid/">test</a><textarea></textarea>
+          <a href="https://example.invalid/">test</a><textarea></textarea><button>Send</button>
           <script>document.querySelector("textarea").value = sessionStorage.draft || ""</script>`;
         return new Response(html, { headers: { "Content-Type": "text/html", "Cache-Control": "no-store" } });
       },
@@ -81,9 +81,13 @@ function popup(rows = [a,b,c]) {
       props: () => ({}), checking: () => true, closeOverlay: () => actions.push(["dismiss"]),
       lavishCurrent: (id: number, key: number) => intent === id && (!key || key === inputNumber),
       lavishComposing: () => marked,
-      lavishRequest(...args: string[]) { intent++; actions.push(args); },
+      lavishRequest(...args: string[]) {
+        if (!["refresh","isolate","recycle"].includes(args[0])) intent++;
+        actions.push(args);
+      },
     },
     InputState: { new: () => input },
+    ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     VirtualListScrollHandle: { new: () => ({ scroll_to_item() {}, offset: () => ({y:0}), viewport_size: () => ({height:200}) }) },
   };
   const Dialog = new Function(...Object.keys(api), source.replace(/^import .*;\n/gm, "")
@@ -184,20 +188,56 @@ test("panel can precede discovery, Tab cancels it and composition suppresses sub
   expect(actions.at(-1)[0]).toBe("open");
 });
 
-test("LRU nominees exclude the visible handle and keep never implies browser or release", () => {
-  const {view, actions} = popup();
+test("a third click opens directly and only then nominates older hidden editors", () => {
+  const d = row(4);
+  const {view, actions, intent} = popup([a,b,c,d]);
   const retained = [{...a,handle:"6",used:5},{...b,handle:"7",used:3}];
-  view.receive({retained,visible:""});
-  view.pick(c.lavish_scope);
-  expect(actions.at(-1)[3]).toBe("7");
-  view.receive({full:c.lavish_scope,blocked:2});
-  expect(actions.at(-1)[3]).toBe("6");
-  view.receive({full:c.lavish_scope,blocked:1});
+  view.receive({retained,visible:a.lavish_scope});
+  view.pick(c.lavish_scope,c.ticket);
+  expect(actions).toEqual([["open",c.lavish_scope,c.ticket,""]]);
+  const current = intent();
+  retained.push({...c,handle:"8",used:6});
+  view.receive({retained,visible:c.lavish_scope,activated:true,intent:current});
+  expect(actions.at(-1)).toEqual(["recycle",b.lavish_scope,b.ticket,"7"]);
+  expect(intent()).toBe(current);
   expect(view.pending).toBeNull();
-  expect(actions.map(x=>x[0])).toEqual(["open","open"]);
-  view.receive({retained,visible:b.lavish_scope});
-  view.pick(c.lavish_scope);
-  expect(actions.at(-1)[3]).toBe("6");
+  expect(view.external).toBeFalsy();
+  expect([...view.actions().keys()].some(k => k.startsWith("release"))).toBe(false);
+  // B vetoes eviction. It must not prevent saving A or opening D.
+  view.receive({opening:d.lavish_scope});
+  expect(actions.at(-1)).toEqual(["panel",d.lavish_scope,"",""]);
+  view.receive({retained:[...retained,{...d,handle:"9",used:7}],visible:d.lavish_scope,activated:true});
+  expect(actions.slice(-2)).toEqual([["recycle",a.lavish_scope,a.ticket,"6"],["recycle",b.lavish_scope,b.ticket,"7"]]);
+});
+
+test("ordinary and legacy selections never require a free view", () => {
+  for (const legacy of [false,true]) {
+    const rows = Array.from({length:10},(_,n) => ({...row(n+1),legacy,ticket:legacy ? "" : token(n+11)}));
+    const {view,actions} = popup(rows);
+    const retained: any[] = [];
+    for (const r of rows) {
+      view.pick(r.lavish_scope,r.ticket);
+      expect(actions.at(-1)).toEqual(["open",r.lavish_scope,r.ticket,""]);
+      retained.push({...r,used:retained.length,handle:String(retained.length+1)});
+      view.receive({retained:[...retained],visible:r.lavish_scope,activated:true});
+    }
+    expect(actions.filter(([verb]) => verb !== "open").every(([verb]) => !legacy && verb === "recycle")).toBe(true);
+    expect(view.returns()).toHaveLength(0);
+    expect(view.visible).toBe(rows[9].lavish_scope);
+  }
+});
+
+test("Tab reveals and returns to protected editors outside the filter", () => {
+  const {view,input,cx,actions} = popup();
+  view.receive({retained:[a,b,c].map((r,i) => ({...r,handle:String(i+1)})),visible:c.lavish_scope});
+  input.set_value("no matches");
+  let revealed;
+  view.returnScroll.scroll_to_item = (i: number) => { revealed = i; };
+  view.headerAction = "return-2";
+  view.key({key:"tab",modifiers:{}},cx);
+  expect(revealed).toBe(2);
+  view.key({key:"enter",modifiers:{}},cx);
+  expect(actions.at(-1)).toEqual(["return",c.lavish_scope,c.ticket,"3"]);
 });
 
 const cursor = "0000000100000000000001".padEnd(64,"1");
@@ -249,7 +289,7 @@ test("direct panel before the list arrives pins an exact browser offer", () => {
   const {view, actions} = popup([]);
   view.receive({opening:a.lavish_scope});
   expect(actions.at(-1)).toEqual(["panel",a.lavish_scope,"",""]);
-  view.receive({full:a.lavish_scope,blocked:1,ticket:a.ticket,offer:a});
+  view.receive({fallback:a.lavish_scope,ticket:a.ticket,offer:a});
   expect(actions).toHaveLength(1);
   view.actions().get("external")();
   expect(actions.at(-1)).toEqual(["browser",a.lavish_scope,a.ticket,""]);
@@ -295,4 +335,9 @@ test("Return after an outage pairs the retained handle with only a current ticke
   view.replace([{...a,ticket:c.ticket},b]);
   view.actions().get("return-8")();
   expect(actions.at(-1)).toEqual(["return",a.lavish_scope,c.ticket,"8"]);
+  view.cancel();
+  view.pick(a.lavish_scope,c.ticket);
+  expect(actions.at(-1)).toEqual(["return",a.lavish_scope,c.ticket,"8"]);
+  view.receive({opening:a.lavish_scope});
+  expect(actions.at(-1)).toEqual(["panel",a.lavish_scope,c.ticket,"8"]);
 });

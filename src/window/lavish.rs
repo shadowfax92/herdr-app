@@ -60,7 +60,7 @@ pub(crate) fn selection(action: &str, scope: &str, ticket: &str, handle: &str) -
             && s.bytes()
                 .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
     };
-    let slot = !handle.is_empty()
+    let retained = !handle.is_empty()
         && !handle.starts_with('0')
         && handle.parse::<u64>().is_ok()
         && handle.bytes().all(|c| c.is_ascii_digit());
@@ -68,18 +68,12 @@ pub(crate) fn selection(action: &str, scope: &str, ticket: &str, handle: &str) -
         "search" | "cancel" | "refresh" => {
             scope.is_empty() && ticket.is_empty() && handle.is_empty()
         }
-        "panel" => hex(scope) && ticket.is_empty() && (handle.is_empty() || slot),
-        "isolate" => hex(scope) && hex(ticket) && slot,
-        "release" => hex(scope) && ticket.is_empty() && slot,
-        "open" | "return" | "browser" => {
-            hex(scope)
-                && (ticket.is_empty() || hex(ticket))
-                && match action {
-                    "return" => slot,
-                    "browser" => handle.is_empty(),
-                    _ => handle.is_empty() || slot,
-                }
+        "panel" => {
+            hex(scope) && ((ticket.is_empty() && handle.is_empty()) || (hex(ticket) && retained))
         }
+        "isolate" | "recycle" => hex(scope) && hex(ticket) && retained,
+        "return" => hex(scope) && (ticket.is_empty() || hex(ticket)) && retained,
+        "open" | "browser" => hex(scope) && (ticket.is_empty() || hex(ticket)) && handle.is_empty(),
         _ => false,
     };
     valid.then(|| format!("{scope}:{ticket}:{handle}"))
@@ -95,7 +89,7 @@ pub(crate) fn registration(copy: u64) -> i64 {
 pub(crate) fn reserve(copy: u64, action: &str, scope: &str) -> u64 {
     let selection = match action {
         "panel" | "open" | "return" | "browser" => CString::new(scope).ok(),
-        "cancel" | "search" | "release" => None,
+        "cancel" | "search" => None,
         _ => return 0,
     };
     // SAFETY: the host copies the optional selection before returning.
@@ -375,13 +369,18 @@ mod tests {
     fn only_the_private_selection_format_can_reach_webkit() {
         let scope = "a".repeat(64);
         let ticket = "0".repeat(64);
-        assert!(super::selection("open", &scope, &ticket, "1").is_some());
+        assert!(super::selection("open", &scope, &ticket, "").is_some());
+        assert!(super::selection("recycle", &scope, &ticket, "1").is_some());
         assert!(super::selection("isolate", &scope, &ticket, "1").is_some());
         assert!(super::selection("panel", &scope, "", "").is_some());
+        assert!(super::selection("panel", &scope, &ticket, "1").is_some());
         for (action, key, proof, handle) in [
             ("present", scope.as_str(), "", ""),
             ("panel", &scope, &ticket, ""),
-            ("release", &scope, "", "0"),
+            ("release", &scope, "", "1"),
+            ("recycle", &scope, "", "1"),
+            ("recycle", &scope, &ticket, "0"),
+            ("open", &scope, &ticket, "1"),
             ("return", &scope, &ticket, ""),
             ("isolate", &scope, "", "1"),
             ("isolate", &scope, &ticket, ""),

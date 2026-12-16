@@ -2,7 +2,7 @@
 // dialog owns selection. Native replies never carry a route or editor proof.
 import { readReports, instant } from "./feed.js";
 import { View, div } from "gpui-kit";
-import { v_flex, h_flex, Input, InputState, Scrollbar, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Input, InputState, Scrollbar, ScrollHandle, v_virtual_list, VirtualListScrollHandle } from "gpui-base";
 import * as host from "herdr";
 const { checking, props, closeOverlay, nextCommand, theme, window, settings } = host;
 
@@ -21,7 +21,7 @@ function age(time) {
 }
 
 // One result per laptop-issued scope, including archived siblings. Only
-// feed and slot metadata changes rebuild the order. A redraw, arrow or
+// feed and editor metadata changes rebuild the order. A redraw, arrow or
 // change of displayed document doesn't scan or sort the collection.
 class Reports {
   constructor() {
@@ -33,7 +33,7 @@ class Reports {
   }
 
   replace(rows) {
-    // Parse and index once per observation. Changing a slot or moving
+    // Parse and index once per observation. Changing a report or moving
     // focus keeps this order and the picker never needs to fetch a row.
     this.ordered = rows.filter(scopeOf).map(r => {
       const search = [r.id, r.title, r.project, machine(r), r.agent, r.secondmate, r.owner, r.page]
@@ -46,7 +46,7 @@ class Reports {
   }
 
   retain(held) {
-    // Foundation does not promise stable JSON key order on a slot switch.
+    // Foundation does not promise stable JSON key order across updates.
     if (held.length === this.held.length && held.every((r, i) => {
       const prior = this.held[i], keys = Object.keys(r);
       return keys.length === Object.keys(prior).length && keys.every(k => prior[k] === r[k]);
@@ -57,12 +57,12 @@ class Reports {
 
   rebuild() {
     this.byScope = new Map(this.catalog);
-    // Held documents are separate actions, never extra search results.
-    // A replaced ticket must not make a new opening inherit an old slot.
+    // A retained editor is never an extra search result. Only the host
+    // can establish whether a new ticket still names that same opening.
     for (const r of this.held) {
       const current = this.catalog.get(scopeOf(r));
       if (!r.replaced && current && current.ticket === r.ticket)
-        this.byScope.set(scopeOf(r), { ...current, slot: r.slot, lost: r.lost });
+        this.byScope.set(scopeOf(r), { ...current, offline: r.offline, lost: r.lost });
     }
     this.all = this.held.length ? Array.from(this.byScope.values()) : this.ordered;
     this.filter(this.query);
@@ -96,6 +96,7 @@ export default class Lavish extends View {
     this.input = InputState.new({ placeholder: "Find a report, owner or machine" });
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new();
+    this.returnScroll = ScrollHandle.new();
     this.input.on("change", (_e, cx) => {
       // A space or case edit still takes ownership from a delayed open.
       // Only the exact panel request may clear the input without cancelling.
@@ -208,7 +209,6 @@ export default class Lavish extends View {
 
   clearIntent() {
     this.pending = this.external = this.offer = this.pendingTicket = this.status = null;
-    this.victims = [];
     this.direct = false;
   }
 
@@ -262,6 +262,7 @@ export default class Lavish extends View {
       this.compact = msg.compact;
       this.searching = msg.searching;
       this.reports.retain(msg.retained);
+      if (msg.activated) this.trim();
       if (current && msg.activated && this.visible === this.pending) {
         this.clearIntent();
         if (this.reports.indices.has(this.visible)) this.select(this.visible);
@@ -304,7 +305,7 @@ export default class Lavish extends View {
       this.input.focus();
       this.input.set_selected_range({ start: 0, end: this.input.value().length });
     }
-    if (msg.error || msg.browser || msg.full || msg.fallback) {
+    if (msg.error || msg.browser || msg.fallback) {
       if (msg.scope && this.pending !== msg.scope) return;
       // A direct panel selection gains a ticket from its first resolution.
       // Any subsequent attempt must name that same opening.
@@ -312,13 +313,11 @@ export default class Lavish extends View {
         this.direct = false;
         this.pendingTicket = msg.ticket;
       }
-      if (msg.full && this.victims?.length && !this.direct) return this.tryNext();
-      this.external = msg.fallback || msg.full;
+      this.external = msg.fallback;
       this.offer = msg.offer;
       this.pending = this.headerAction = null;
       if (!this.external) this.pendingTicket = null;
-      this.status = msg.error || (msg.fallback ? "Use the browser for this report." :
-        msg.full ? "Keep #" + msg.blocked + " open. Retry, release it or use the browser." : "Unsent work stays here.");
+      this.status = msg.error || (msg.fallback ? "Use the browser for this report." : "Unsent work stays here.");
     }
   }
 
@@ -330,10 +329,15 @@ export default class Lavish extends View {
   open(scope, verb = "open") {
     if (!scope || (this.pending === scope && verb === "open")) return;
     const held = this.reports.held.find(r => scopeOf(r) === scope);
-    const row = verb === "return" || (verb === "browser" && scope === this.visible) ?
-      held : scope === this.external && this.offer ? this.offer : this.reports.catalog.get(scope) || held;
-    if (verb === "return" && (!held || held.replaced)) return;
     const observed = this.reports.catalog.get(scope);
+    // A normal click after reconnect must use the same exact-handle
+    // recovery path as a retained editor outside the current filter.
+    const recover = held?.ticket && observed?.ticket && (held.offline || held.ticket !== observed.ticket);
+    if (verb === "open" && this.reports.indices.has(scope)) this.select(scope);
+    if (verb === "open" && recover) verb = "return";
+    const row = verb === "return" || (verb === "browser" && scope === this.visible) ?
+      held : scope === this.external && this.offer ? this.offer : observed || held;
+    if (verb === "return" && (!held || held.replaced)) return;
     if (verb === "return" && held.ticket && !observed?.ticket) {
       this.status = "Reconnect and refresh to recover this editor.";
       return;
@@ -341,21 +345,21 @@ export default class Lavish extends View {
     this.headerAction = this.external = this.offer = this.status = null;
     this.direct = verb === "panel";
     this.pending = scope;
-    this.pendingTicket = this.direct ? null : verb === "return" ? observed?.ticket : row?.ticket;
-    if (verb === "open" && this.reports.indices.has(scope)) this.select(scope);
-    if (verb === "browser" || verb === "return") {
-      send(verb, scope, this.pendingTicket, verb === "return" ? held.handle : "");
-      return;
-    }
-    // Only the mod chooses victims. The host rechecks attachment and the
-    // exact handle and may veto every candidate without destroying a view.
-    this.victims = this.reports.held.length < 2 || held ? [] :
-      this.reports.held.filter(r => scopeOf(r) !== this.visible).sort((a,b) => a.used - b.used);
-    this.tryNext();
+    const returning = verb === "return" || (this.direct && recover);
+    this.pendingTicket = returning ? observed?.ticket : this.direct ? null : row?.ticket;
+    send(verb, scope, this.pendingTicket, returning ? held.handle : "");
   }
 
-  tryNext() {
-    send(this.direct ? "panel" : "open", this.pending, this.pendingTicket, this.victims.shift()?.handle);
+  // Keep the current and previous reports warm. Cleanup follows activation
+  // and never gates it. Retry older busy editors on the next switch so one
+  // protected draft cannot prevent ordinary saved views from being recycled.
+  trim() {
+    const hidden = this.reports.held.filter(r => scopeOf(r) !== this.visible).sort((a,b) => b.used - a.used);
+    for (const r of hidden.slice(1)) {
+      if (r.ticket && !r.offline && !r.replaced && !r.lost && !r.unverified &&
+          this.reports.catalog.get(scopeOf(r))?.ticket === r.ticket)
+        send("recycle", scopeOf(r), r.ticket, r.handle);
+    }
   }
 
   navigate(step, msg = {}) {
@@ -381,8 +385,13 @@ export default class Lavish extends View {
     else this.dismiss();
   }
 
-  // Tab and clicks use the same actions. Retained views remain reachable
-  // even when their rows are missing or outside the current filter.
+  // Keep a way back when a filter or legacy feed hides a retained page.
+  // The usual way back is the report itself, without a second list of tabs.
+  returns() {
+    return this.reports.held.filter(r => !r.unverified && !r.replaced &&
+      (!this.reports.indices.has(scopeOf(r)) || r.offline || r.lost));
+  }
+
   actions() {
     const buttons = new Map([["focus", () => send("search")]]);
     if (this.reports.eligible.length) {
@@ -397,14 +406,8 @@ export default class Lavish extends View {
       buttons.set("cancel", () => this.cancel());
       buttons.set("external", () => this.open(this.external, "browser"));
     }
-    for (const r of this.reports.held) {
-      if (!r.unverified && !r.replaced)
-        buttons.set("return-" + r.handle, () => this.open(scopeOf(r), "return"));
-      buttons.set("release-" + r.handle, () => {
-        this.clearIntent();
-        send("release", scopeOf(r), "", r.handle);
-      });
-    }
+    for (const r of this.returns())
+      buttons.set("return-" + r.handle, () => this.open(scopeOf(r), "return"));
     buttons.set("refresh", () => this.refresh(true));
     return buttons;
   }
@@ -421,6 +424,8 @@ export default class Lavish extends View {
       else {
         const item = cycle[(next + cycle.length) % cycle.length];
         this.headerAction = item === "search" ? null : item;
+        if (item.startsWith("return-"))
+          this.returnScroll.scroll_to_item(this.returns().findIndex(r => "return-" + r.handle === item));
         if (this.headerAction) this.handle.focus();
         else this.input.focus();
       }
@@ -439,7 +444,7 @@ export default class Lavish extends View {
     const scope = scopeOf(r), shown = this.visible === scope;
     const state = r.lost ? "Exited" :
       unavailable(r) ? "Stale" : r.state === "ended" ? "Ended" : r.agent || r.secondmate;
-    const detail = [machine(r), state, r.slot && (shown ? "Viewing #" : "Open #") + r.slot].filter(Boolean).join(" · ");
+    const detail = [machine(r), state, r.offline && "Read-only"].filter(Boolean).join(" · ");
     const owner = [r.owner, r.page].filter(Boolean).join(" · ");
     const title = r.title || r.id;
     return v_flex().h(HEIGHT).w_full().flex_none().justify_center().rounded(7).px(9).gap(4)
@@ -497,10 +502,11 @@ export default class Lavish extends View {
     const freshness = (this.sources || []).map(s => machine(s) + " " + s.status +
       (s.age_ms == null ? "" : " " + Math.floor((s.age_ms + Date.now() - this.updated)/1000) + "s")).join(" · ");
     const state = review?.lost ? "Process exited" : review?.replaced ? "Installation or machine changed" :
-      review?.offline ? "Read-only recovery · Copy unsent work before release" :
+      review?.offline ? "Read-only recovery · Copy unsent work before quitting" :
       review?.unverified ? "Verifying…" : review?.changed ? "Review changed · Use browser" :
       review?.ended ? "Ended · read only" : "";
-    const title = review ? ["#" + review.slot, label(review), state].filter(Boolean).join(" · ") : "Choose a report";
+    const title = review ? [label(review), state].filter(Boolean).join(" · ") : "Choose a report";
+    const returns = this.returns();
     const small = this.width < 690;
     const failures = (this.sources || []).filter(s => !["fresh","cached"].includes(s.status));
     const direction = (step, name) => {
@@ -519,13 +525,14 @@ export default class Lavish extends View {
       .when(!!offer, el => el.child(h_flex().flex_none().gap(3)
         .child(action("cancel", "Cancel"))
         .child(action("external", "Open " + offer.id + " in browser ↗", "Open " + label(offer) + " in browser"))))
-      .children(index.held.map(r => v_flex().flex_none().px(5)
-        .child(h_flex().items_center().gap(2)
-          .child(div().flex_1().min_w(0).truncate().child("#" + r.slot + " · " + r.id + " · " + machine(r)))
-          .child(action("return-" + r.handle, r.offline ? "Recover copy" : r.lost ? "Recover" : "Return", (r.offline ? "Recover read-only copy of " : "Return to ") + label(r)))
-          .child(action("release-" + r.handle, "Release", "Release " + label(r))))
-        .child(div().truncate().text_color(t.muted).text_size(11.5).child(
-          (r.replaced ? "Disconnected · " : r.offline ? "Read-only · " : "") + r.owner + " · " + r.page))))
+      .when(returns.length > 0, el => el.child(v_flex().id("retained-reports").flex_none().max_h(104)
+        .overflow_y_scroll().track_scroll(this.returnScroll)
+        .children(returns.map(r => v_flex().flex_none().px(5)
+          .child(h_flex().items_center().gap(2)
+            .child(div().flex_1().min_w(0).truncate().child(r.id + " · " + machine(r)))
+            .child(action("return-" + r.handle, r.offline ? "Recover copy" : r.lost ? "Recover" : "Return",
+              (r.offline ? "Recover read-only copy of " : "Return to ") + label(r))))
+          .child(div().truncate().text_color(t.muted).text_size(11.5).child(r.owner + " · " + r.page))))))
       .when(!!this.failure, el => el.child(div().px(6).flex_none().child(this.failure)))
       .when(!!failures.length, el => el.child(div().px(6).flex_none().truncate()
         .child(failures.map(s => machine(s) + " " + s.status).join(" · "))))
